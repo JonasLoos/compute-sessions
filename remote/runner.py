@@ -160,6 +160,8 @@ class Session:
         self.config_path = self.dir / "config.json"
         self.workdir = self.dir / "workdir"
         self.logdir = self.dir / "logs"
+        # This job's own output file (<job id>.out, opened by the scheduler) — not in logs/, which the container can write.
+        self.runner_logs = self.dir / "runner-logs"
         self.home_dir = self.dir / "home"
         self.sshd_dir = self.dir / ".sshd"
         self.helpers_dir = self.dir / ".helpers"
@@ -187,7 +189,7 @@ class Session:
 
 def scheduler_reason(sess):
     """Why the scheduler signalled this job: slurmstepd writes "CANCELLED … DUE TO TIME LIMIT" (or PREEMPTION) into the job's output file before it signals."""
-    path = sess.logdir / f"runner-{os.environ.get('SLURM_JOB_ID', '')}.out"
+    path = sess.runner_logs / f"{os.environ.get('SLURM_JOB_ID', '')}.out"
     try:
         with path.open("rb") as fh:
             fh.seek(max(0, path.stat().st_size - 65536))
@@ -256,11 +258,16 @@ def detect_gpu_models():
 
 
 def prepare_sshd(sess, port, setenv):
-    """Session-local sshd config + host key + authorized_keys, written under sess.sshd_dir (bind-mounted into the container at /sshd)."""
-    sess.sshd_dir.mkdir(parents=True, exist_ok=True)
-    host_key = sess.sshd_dir / "host_key"
-    if not host_key.is_file():
-        subprocess.run(["ssh-keygen", "-t", "ed25519", "-f", host_key, "-N", "", "-q"], check=True)
+    """Session-local sshd config + host key + authorized_keys, written into a fresh sess.sshd_dir (bind-mounted into the container at /sshd)."""
+    # The container can write to /sshd, so nothing an earlier activation left there is written to again (a symlink in place of a file would be followed out of the session): each activation gets a new directory. The old one is moved aside first — removing it can fail while a container that is still shutting down holds files in it.
+    try:
+        os.rename(sess.sshd_dir, sess.dir / f".sshd.old.{time.time_ns()}")
+    except FileNotFoundError:
+        pass
+    for old in sess.dir.glob(".sshd.old.*"):
+        shutil.rmtree(old, ignore_errors=True)
+    sess.sshd_dir.mkdir(parents=True)
+    subprocess.run(["ssh-keygen", "-t", "ed25519", "-f", sess.sshd_dir / "host_key", "-N", "", "-q"], check=True)
 
     # The in-container sshd accepts any key that can already log into the cluster — i.e. the user's own ~/.ssh/authorized_keys. That means the same laptop key used to reach the login node authenticates into the container too, without shipping an extra keypair.
     auth = sess.sshd_dir / "authorized_keys"

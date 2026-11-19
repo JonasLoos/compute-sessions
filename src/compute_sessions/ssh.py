@@ -197,7 +197,7 @@ class HostAccess:
         opts = [
             "ControlMaster=auto", f"ControlPath={self.container_control_path(session_id)}", f"ControlPersist={_CONTAINER_PERSIST}",
             "ServerAliveInterval=15", "ServerAliveCountMax=3", "ConnectTimeout=15",
-            # The container's host key is per session and its sshd is reachable only through our own tunnel.
+            # The container's host key is per activation and its sshd is reachable only through our own tunnel.
             "StrictHostKeyChecking=no", "UserKnownHostsFile=/dev/null",
             # VERBOSE logs "Authenticated to …" once a login succeeds — run.py tells from it whether a failed connection could have run anything.
             "LogLevel=VERBOSE",

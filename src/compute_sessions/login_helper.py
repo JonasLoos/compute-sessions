@@ -461,9 +461,9 @@ def op_show(ctx):
         info, out["job"] = reconcile(ctx, sid, info)
     out["info"] = info
     if info.get("status") == "failed":
-        logdir = ctx.sdir(sid) + "/logs"
+        logdir = ctx.sdir(sid) + "/runner-logs"
         try:
-            runner_logs = sorted((n for n in os.listdir(logdir) if n.startswith("runner")), key=lambda n: os.lstat(os.path.join(logdir, n)).st_mtime)
+            runner_logs = sorted(os.listdir(logdir), key=lambda n: os.lstat(os.path.join(logdir, n)).st_mtime)
         except OSError:
             runner_logs = []
         if runner_logs:
@@ -877,8 +877,9 @@ def op_submit(ctx):
         # The previous activation's runtime state must not show through while pending — nor its job id: show() would find that job gone and fail the fresh session.
         info.update(resources=r, idle_timeout_minutes=req.get("idle_timeout_minutes") or info.get("idle_timeout_minutes") or 20, image=req["image"], status="pending", job_id=None, node=None, sshd_port=None, gpu=None, last_activity_at=None, job_started_at=None, stop_reason=None, busy=None, submitted_at=now_iso())
         ctx.write_info(sid, info)  # before sbatch: the runner reads the record as its first act
-        logs = ctx.sdir(sid) + "/logs"
-        os.makedirs(logs, exist_ok=True)  # the scheduler opens --output before the runner runs; a record an abort wrote has no logs dir
+        # The job's own log is kept out of logs/, which the container can write: the scheduler follows a symlink planted at the path it opens. It opens --output before the runner runs, so the directory is made here.
+        logs = ctx.sdir(sid) + "/runner-logs"
+        os.makedirs(logs, exist_ok=True)
         flags = ["--export=ALL", "--parsable", "--job-name=cs-" + sid, "--partition=" + r["partition"]]
         exclude = list(req.get("exclude_nodes") or [])
         if r.get("gpus"):
@@ -891,7 +892,7 @@ def op_submit(ctx):
             flags.append("--constraint=" + r["gpu_type"])
         if r.get("cpus"):
             flags.append("--cpus-per-task=%d" % r["cpus"])
-        flags += ["--mem=%dG" % r["mem"], "--output=%s/runner-%%j.out" % logs]
+        flags += ["--mem=%dG" % r["mem"], "--output=%s/%%j.out" % logs]
         rc, out, err = slurm(["sbatch"] + flags + [ctx.base + "/runner.py", "--base", ctx.base, "--session-id", sid, "--login", req["login"]], 120)
         lines = out.strip().splitlines()
         job_id = lines[-1].split(";")[0].strip() if rc == 0 and lines else ""

@@ -481,8 +481,9 @@ def test_submit_renders_sbatch_flags(env):
     info = sess.activate(cluster, "hydra_aaa111", sess.ResourceRequest(partition="gpu-2h", gpus=2, gpu_type="h100|80gb", mem=64))
     assert (info.status, info.job_id) == (SessionStatus.PENDING, "4711")
     (argv,) = env.slurm_log("sbatch")
-    logs = env.base / "sessions" / "hydra_aaa111" / "logs"
-    assert argv == f"--export=ALL --parsable --job-name=cs-hydra_aaa111 --partition=gpu-2h --exclude=head025 --gpus-per-node=2 --constraint=h100|80gb --mem=64G --output={logs}/runner-%j.out {env.base}/runner.py --base {env.base} --session-id hydra_aaa111 --login hydra-internal"
+    logs = env.base / "sessions" / "hydra_aaa111" / "runner-logs"
+    assert logs.is_dir()  # the scheduler opens the job log before the runner runs
+    assert argv == f"--export=ALL --parsable --job-name=cs-hydra_aaa111 --partition=gpu-2h --exclude=head025 --gpus-per-node=2 --constraint=h100|80gb --mem=64G --output={logs}/%j.out {env.base}/runner.py --base {env.base} --session-id hydra_aaa111 --login hydra-internal"
     rec = env.read("hydra_aaa111")
     assert rec.resources == {"partition": "gpu-2h", "gpus": 2, "gpu_type": "h100|80gb", "mem": 64} and rec.image == "images/default.sif"
 
@@ -1464,9 +1465,14 @@ def test_log_reads_do_not_follow_symlinks_planted_in_the_container(env):
     os.mkfifo(d / "cmd_leak.err")  # would block a plain open()
     r = sess.logs(env.cluster, ["hydra_aaa111", "cmd_leak"])
     assert r["out"] == b"" and r["err"] == b"" and "PRIVATE" not in json.dumps(sess.list_commands(env.cluster, "hydra_aaa111"))
+    # The failure log tail comes from the job log directory, which the container cannot write — never from logs/.
     (d / "runner-1.out").symlink_to(secret)
+    (d / "2.out").symlink_to(secret)
     env.record("hydra_aaa111", status=SessionStatus.FAILED)
     assert "failure_log_tail" not in sess.show(env.cluster, "hydra_aaa111", squeue=False, probe=False)
+    (d.parent / "runner-logs").mkdir()
+    (d.parent / "runner-logs" / "7.out").write_text("fatal: sshd did not come up\n")
+    assert sess.show(env.cluster, "hydra_aaa111", squeue=False, probe=False)["failure_log_tail"] == "fatal: sshd did not come up\n"
 
 
 def test_command_states_from_log_files(env):
@@ -2116,3 +2122,12 @@ def test_runner_sshd_config_allows_parallel_streams_and_drops_dead_clients(tmp_p
     assert keys[0] == "ssh-ed25519 AAAA test" and keys[-1].startswith('from="127.0.0.1" ssh-ed25519 ') and sess.runner_key.parent == sess.dir
     lines = (sess.sshd_dir / "sshd_config").read_text().splitlines()
     assert {"MaxSessions 100", "ClientAliveInterval 15", "ClientAliveCountMax 3", "SetEnv CUDA_VISIBLE_DEVICES=0"} <= set(lines)
+    # The container can write /sshd: links it left there must not make the next activation write outside the session.
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    for name in ("sshd_config", "authorized_keys", "host_key"):
+        (sess.sshd_dir / name).unlink()
+        (sess.sshd_dir / name).symlink_to(victim)
+    runner.prepare_sshd(sess, 2223, {})
+    assert victim.read_text() == "keep" and "Port 2223" in (sess.sshd_dir / "sshd_config").read_text()
+    assert not any(p.is_symlink() for p in sess.sshd_dir.iterdir()) and not list(sess.dir.glob(".sshd.old.*"))
