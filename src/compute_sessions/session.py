@@ -309,7 +309,7 @@ def download(cluster: Cluster, sid: str, info: SessionInfo, remote_rel: str, loc
 
 
 def upload(cluster: Cluster, sid: str, info: SessionInfo, local_path: str, remote_rel: str) -> dict:
-    """Copy a local file or directory into the workdir, no .gitignore filtering (cp/rsync destination conventions, see _resolve_dest). Empty `remote_rel` = the local basename at the workdir root. A symlink's content is sent under the link's own name, like cp. The transfer writes to the verified real path inside the workdir."""
+    """Copy a local file or directory into the workdir, no .gitignore filtering (cp/rsync destination conventions, see _resolve_dest). `remote_rel` `.` (or empty) is the workdir itself. A symlink's content is sent under the link's own name, like cp. The transfer writes to the verified real path inside the workdir."""
     raw_local = str(local_path)
     resolved = _resolve_local_inside_project(Path(raw_local), info, "upload local_path")
     if not resolved.exists():

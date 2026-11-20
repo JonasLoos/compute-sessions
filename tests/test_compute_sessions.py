@@ -1661,6 +1661,12 @@ def test_upload_dest_conventions(env):
     res = _cs("upload", "hydra_aaa111", "ckpt.pt", "eval.jsonl", "outputs/")
     assert res.exit_code == 0 and res.stdout == "ckpt.pt -> outputs/ckpt.pt\neval.jsonl -> outputs/eval.jsonl\n"
     assert _cs("upload", "hydra_aaa111", "ckpt.pt", "eval.jsonl", "outputs").exit_code == 2
+    # The destination is never implied: a call without one says what is missing, and transfers nothing.
+    res = _cs("upload", "hydra_aaa111", "adapter/config.json")
+    assert res.exit_code == 2 and "no destination given: REMOTE" in res.stderr and not (wd / "config.json").exists()
+    res = _cs("download", "hydra_aaa111", "outputs/geometry/ckpt.pt")
+    assert res.exit_code == 2 and "no destination given: LOCAL" in res.stderr
+    assert _cs("upload", "hydra_aaa111", "ckpt.pt", "./").stdout == "ckpt.pt -> ckpt.pt\n"
     # A symlink is uploaded under its own name, like cp — never over a remote file that happens to share its target's name.
     (wd / "two.txt").write_text("remote only")
     (proj / "nested").mkdir()
@@ -1949,7 +1955,7 @@ def test_reads_do_not_hold_the_idle_timer(env):
     (env.proj / "up.txt").write_text("u")
     assert _cs("ls", "hydra_aaa111").exit_code == 0 and _cs("download", "hydra_aaa111", "result.txt", "result.txt").exit_code == 0
     assert (env.proj / "result.txt").read_text() == "r" and not (d / ".activity").exists()
-    assert _cs("upload", "hydra_aaa111", "up.txt").exit_code == 0 and (d / ".activity").exists()
+    assert _cs("upload", "hydra_aaa111", "up.txt", "./").exit_code == 0 and (d / ".activity").exists()
 
 
 def test_mem_accepts_the_unit_cs_prints():

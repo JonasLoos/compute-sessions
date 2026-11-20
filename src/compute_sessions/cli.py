@@ -680,10 +680,10 @@ def sync(session: str, rebuild_manifest: bool, follow_symlinks: bool) -> None:
         click.echo(f"cs: cleanup error: {e}", err=True)
 
 
-def _split_sources_dest(rest: list[str], usage: str) -> tuple[list[str], str | None]:
-    """Split transfer args into (sources, dest). One arg = source only; two = source + dest; more = the last must name a directory with a trailing `/` — the only unambiguous multi-source form."""
-    if len(rest) == 1:
-        return rest, None
+def _split_sources_dest(rest: list[str], usage: str, dest_is: str = "") -> tuple[list[str], str]:
+    """Split transfer args into (sources, dest): the destination is always given — a default would place a file where the caller did not look. Several sources need one that names a directory with a trailing `/`, the only unambiguous form."""
+    if len(rest) < 2:
+        _usage(usage + (f" — no destination given: {dest_is}" if rest else ""))
     if len(rest) == 2:
         return rest[:1], rest[1]
     if not rest[-1].endswith("/"):
@@ -696,21 +696,18 @@ def _split_sources_dest(rest: list[str], usage: str) -> tuple[list[str], str | N
     return rest[:-1], rest[-1]
 
 
-@cli.command(short_help="Copy into the workdir: cs upload SESSION LOCAL... [REMOTE]")
-@click.argument("args", nargs=-1, required=True, metavar="SESSION LOCAL... [REMOTE]")
+@cli.command(short_help="Copy into the workdir: cs upload SESSION LOCAL... REMOTE")
+@click.argument("args", nargs=-1, required=True, metavar="SESSION LOCAL... REMOTE")
 def upload(args: tuple[str, ...]) -> None:
-    """Copy into the workdir, bypassing .gitignore: cs upload SESSION LOCAL... [REMOTE]
+    """Copy into the workdir, bypassing .gitignore: cs upload SESSION LOCAL... REMOTE
 
-    For datasets, weights, .env — anything sync skips. LOCAL is relative to the project dir (absolute paths must stay inside it or an agent scratchpad: /tmp/claude-*, /tmp/codex-*, /tmp/agent-*), REMOTE to the workdir (default: the local basename). cp conventions: REMOTE ending in '/' (or an existing dir) receives the source inside it; otherwise it names the result — except that an existing dir with the source dir's own name is merged into, so repeating an upload does not nest. A directory is placed as a directory; 'dir/' as LOCAL merges its contents into REMOTE. Several LOCALs need a REMOTE ending in '/'. Missing destination directories are created.
+    For datasets, weights, .env — anything sync skips. LOCAL is relative to the project dir (absolute paths must stay inside it or an agent scratchpad: /tmp/claude-*, /tmp/codex-*, /tmp/agent-*), REMOTE to the workdir (`./` is the workdir itself). cp conventions: REMOTE ending in '/' (or an existing dir) receives the source inside it; otherwise it names the result — except that an existing dir with the source dir's own name is merged into, so repeating an upload does not nest. A directory is placed as a directory; 'dir/' as LOCAL merges its contents into REMOTE. Several LOCALs need a REMOTE ending in '/'. Missing destination directories are created.
     """
-    usage = "usage: cs upload SESSION LOCAL... [REMOTE]"
     r, rest = _container(args, touch=True)
-    if not rest:
-        _usage(usage)
-    sources, dest = _split_sources_dest(rest, usage)
+    sources, dest = _split_sources_dest(rest, "usage: cs upload SESSION LOCAL... REMOTE", "REMOTE is the path in the workdir, `./` for the workdir itself")
     info = SessionInfo.from_json(r["info"])
     for src in sources:
-        out = sess.upload(_cluster(), r["sid"], info, src, dest or "")
+        out = sess.upload(_cluster(), r["sid"], info, src, dest)
         click.echo(f"{out['local_path']} -> {out['remote_path']}")
 
 
@@ -721,11 +718,8 @@ def download(args: tuple[str, ...]) -> None:
 
     REMOTE is relative to the workdir (no wildcards), LOCAL to the project dir (absolute paths must stay inside it or an agent scratchpad: /tmp/claude-*, /tmp/codex-*, /tmp/agent-*). cp conventions: LOCAL ending in '/' (or an existing dir) receives the source inside it; otherwise it names the result — except that an existing dir with the source dir's own name is merged into, so repeating a download does not nest. A directory is placed as a directory; 'dir/' as REMOTE merges its contents into LOCAL. Several REMOTEs need a LOCAL ending in '/'. Destination directories must already exist (as with cp).
     """
-    usage = "usage: cs download SESSION REMOTE... LOCAL"
     r, rest = _container(args)
-    if len(rest) < 2:
-        _usage(usage)
-    sources, dest = _split_sources_dest(rest, usage)
+    sources, dest = _split_sources_dest(rest, "usage: cs download SESSION REMOTE... LOCAL", "LOCAL is the path on this machine, relative to the project dir (`./` for the project dir itself)")
     info = SessionInfo.from_json(r["info"])
     for src in sources:
         out = sess.download(_cluster(), r["sid"], info, src, dest)
