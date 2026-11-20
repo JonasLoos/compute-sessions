@@ -335,7 +335,7 @@ def cmd_status(base, mark=0):
 def command_rows(logdir, mark=0):
     """All recorded commands, newest first: {command_id, status, [exit_code, started_at, exited_at, queued_at]}. started_at comes from `.start` — the `.pid` mtime is the heartbeat. A command that has not started has queued_at instead, the time of the request: one queued for the activation, and one held by `cs run --after` (`.wait` exists; `.start` is touched again when it starts). Internal `cmd_venvsnap_*` housekeeping is hidden. `mark`: see activation_mark."""
     now = time.time()
-    rows = {}
+    rows, held, chained = {}, set(), set()
     try:
         names = os.listdir(logdir)
     except FileNotFoundError:
@@ -344,17 +344,17 @@ def command_rows(logdir, mark=0):
         if not name.startswith("cmd_") or name.startswith("cmd_venvsnap_"):
             continue
         base, _, ext = name.rpartition(".")
-        if ext not in ("start", "pid", "exit", "queued", "wait"):
+        if ext in ("wait", "after"):
+            (held if ext == "wait" else chained).add(base)
+            continue
+        if ext not in ("start", "pid", "exit", "queued"):
             continue
         path = os.path.join(logdir, name)
         try:
             mtime = os.lstat(path).st_mtime
         except OSError:
             continue
-        row = rows.setdefault(base, {"command_id": base, "status": "running", "exit_code": None, "started_at": None, "exited_at": None, "_pid_age": None, "_exit_age": None, "_start": None, "_queued": None, "_wait": False})
-        if ext == "wait":
-            row["_wait"] = True
-            continue
+        row = rows.setdefault(base, {"command_id": base, "status": "running", "exit_code": None, "started_at": None, "exited_at": None, "_pid_age": None, "_exit_age": None, "_start": None, "_queued": None})
         if ext == "queued":
             row["_queued"] = mtime
         elif ext == "start":
@@ -369,7 +369,7 @@ def command_rows(logdir, mark=0):
             row["exited_at"] = mtime
             row["_exit_age"] = now - mtime
     for row in rows.values():
-        pid_age, exit_age, start, queued, wait = row.pop("_pid_age"), row.pop("_exit_age"), row.pop("_start"), row.pop("_queued"), row.pop("_wait")
+        pid_age, exit_age, start, queued, wait = row.pop("_pid_age"), row.pop("_exit_age"), row.pop("_start"), row.pop("_queued"), row["command_id"] in held
         if wait:
             row["started_at"], row["queued_at"] = None, start
         if pid_age is None and exit_age is None and queued is not None:
@@ -382,13 +382,14 @@ def command_rows(logdir, mark=0):
             row["exited_at"] = None
             if wait:
                 row["status"] = "waiting"  # cs run --after: holding the command until the ones it waits for succeed
-                row["_after"] = (read_cmd(os.path.join(logdir, row["command_id"] + ".wait")) or "").split()
 
-    def newness(r):
-        # A waiting command starts after the ones it waits for, so it is listed as newer than them — also when all carry the time of one second (a queued chain is launched at once).
+    def newness(r, depth=0):
+        # A command starts after the ones it waited for (`.after`), so it is listed as newer than them — the times alone cannot tell: the shared FS keeps whole seconds, and a queued chain is launched at once. Session code can write these files, hence the depth limit.
         if "_key" not in r:
             r["_key"] = r["started_at"] or r["exited_at"] or r.get("queued_at") or 0
-            r["_key"] = max([r["_key"]] + [newness(rows[d]) + 0.001 for d in r.get("_after", ()) if d in rows])
+            if r["command_id"] in chained and depth < 100:
+                after = (read_cmd(os.path.join(logdir, r["command_id"] + ".after")) or "").split()
+                r["_key"] = max([r["_key"]] + [newness(rows[d], depth + 1) + 0.001 for d in after if d in rows])
         return r["_key"]
     ordered = sorted(rows.values(), key=lambda r: (newness(r), r["command_id"]), reverse=True)
     for r in ordered:
@@ -619,7 +620,7 @@ def _drop_queued(ctx, sid, cid=None):
         except FileNotFoundError:
             continue
         os.unlink("%s/.dropped.%s" % (qdir, name))
-        for ext in (".queued", ".cmd"):
+        for ext in (".queued", ".cmd", ".after"):
             try:
                 os.unlink("%s/logs/%s%s" % (ctx.sdir(sid), name, ext))
             except FileNotFoundError:
@@ -629,12 +630,12 @@ def _drop_queued(ctx, sid, cid=None):
 
 
 def op_queue(ctx):
-    """Queue a command on a pending session: the runner launches it (the client-built launch script) once the session is active. Refused with `queued: False` when the session is no longer pending — the client then launches it itself."""
+    """Queue a command on a pending session: the runner launches it (the client-built launch script) once the session is active. `after`: the ids it waits for (`cs run --after`), recorded for the order of the listing. Refused with `queued: False` when the session is no longer pending — the client then launches it itself."""
     import base64
     req = ctx.req
     sid, info = ctx.exact()
-    cid = req["cid"]
-    if not CID_RE.match(cid):
+    cid, after = req["cid"], req.get("after") or []
+    if not all(CID_RE.match(c) for c in [cid] + after):
         raise Fail("invalid command id: %r" % cid, kind="usage")
     with locked(sid):
         info = ctx.info(sid)
@@ -645,6 +646,9 @@ def op_queue(ctx):
         os.makedirs(logdir, exist_ok=True)
         with open("%s/%s.cmd" % (logdir, cid), "w") as fh:
             fh.write(req["command"])
+        if after:
+            with open("%s/%s.after" % (logdir, cid), "w") as fh:
+                fh.write(" ".join(after))
         touch("%s/%s.queued" % (logdir, cid))
         with open("%s/.%s.tmp" % (qdir, cid), "wb") as fh:
             fh.write(base64.b64decode(req["script"]))

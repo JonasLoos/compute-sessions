@@ -1140,6 +1140,11 @@ def test_cs_run_after_on_a_pending_session_is_queued_with_its_wait(env, monkeypa
     res = _cs("run", "hydra_aaa111", "-d", "--after", a, "echo never")
     b = res.stdout.strip()
     assert f"queued on hydra_aaa111 — it starts when the session is active, after {a} succeeded" in res.stderr
+    # Queued within one second (the shared FS keeps whole seconds): the one that waits is still listed as the newer one.
+    for cid in (a, b):
+        os.utime(env.logs_dir() / f"{cid}.queued", (1_700_000_000, 1_700_000_000))
+    rows = json.loads(_cs("commands", "hydra_aaa111", "--json").stdout)["commands"]
+    assert [(r["command_id"], r["status"]) for r in rows] == [(b, "queued"), (a, "queued")]
     runner = _load_runner()
     monkeypatch.setattr(runner, "container_login", lambda sess, port: ["env", f"HOME={env.home}", "bash", "-s"])
     env.record("hydra_aaa111", status=SessionStatus.ACTIVE, job_id="1", sshd_port=1)
@@ -1151,6 +1156,9 @@ def test_cs_run_after_on_a_pending_session_is_queued_with_its_wait(env, monkeypa
     c = _cs("run", "hydra_aaa111", "-d", "echo c").stdout.strip()
     d = _cs("run", "hydra_aaa111", "-d", "--after", c, "echo never").stdout.strip()
     assert _cs("kill", "hydra_aaa111", c).stdout == f"{c}: removed from the queue\n"
+    e = _cs("run", "hydra_aaa111", "-d", "--after", d, "echo e").stdout.strip()
+    assert _cs("kill", "hydra_aaa111", e).stdout == f"{e}: removed from the queue\n"
+    assert e not in _cs("commands", "hydra_aaa111").stdout and not list(env.logs_dir().glob(f"{e}.*"))
     env.record("hydra_aaa111", status=SessionStatus.ACTIVE, job_id="1", sshd_port=1)
     runner.launch_queued(runner.Session(env.base, "hydra_aaa111"), 1)
     res = _cs("logs", "hydra_aaa111", "-f", d)
@@ -1522,17 +1530,35 @@ def test_command_states_from_log_files(env):
     assert rows["cmd_dead"]["status"] == "killed" and "started_at" not in rows["cmd_dead"]
     assert rows["cmd_settling"]["status"] == "running"
     assert [r["command_id"] for r in data["commands"]] == ["cmd_settling", "cmd_live", "cmd_long", "cmd_dead"]
-    # A chain launched within one second (queued commands at activation): each command is listed as newer than the one it waits for.
+    # A chain launched within one second (queued commands at activation): each command is listed as newer than the ones it waits for (`.after`), while it waits and after it started — the ids alone would put cmd_zz1 first.
     for cid, after in (("cmd_w3", "cmd_w2"), ("cmd_w1", "cmd_live"), ("cmd_w2", "cmd_w1 cmd_long")):
         mk(f"{cid}.start", 120)
         mk(f"{cid}.pid", 3, "7")
-        mk(f"{cid}.wait", 120, after + " ")
+        mk(f"{cid}.wait", 120)
+        mk(f"{cid}.after", 120, after + " ")
+    for cid in ("cmd_zz1", "cmd_aa2"):
+        mk(f"{cid}.start", 50)
+        mk(f"{cid}.pid", 50, "8")
+        mk(f"{cid}.exit", 50, "0")
+    mk("cmd_aa2.after", 50, "cmd_zz1 ")
+    mk("cmd_gone.after", 50, "cmd_zz1 ")  # no command without its other files
     rows = sess.list_commands(env.cluster, "hydra_aaa111")["commands"]
-    assert [r["command_id"] for r in rows][:5] == ["cmd_settling", "cmd_w3", "cmd_w2", "cmd_w1", "cmd_live"]
-    assert all(r["status"] == "waiting" and "started_at" not in r for r in rows[1:4])
-    for cid in ("cmd_w1", "cmd_w2", "cmd_w3"):
-        for ext in ("start", "pid", "wait"):
-            (d / f"{cid}.{ext}").unlink()
+    assert [r["command_id"] for r in rows] == ["cmd_settling", "cmd_aa2", "cmd_zz1", "cmd_w3", "cmd_w2", "cmd_w1", "cmd_live", "cmd_long", "cmd_dead"]
+    assert all(r["status"] == "waiting" and "started_at" not in r for r in rows[3:6])
+    # Session code can write these files: a loop or a very long chain must not break the listing (cs deactivate reads it too).
+    mk("cmd_zz1.after", 50, "cmd_aa2 ")
+    for i in range(1500):
+        mk(f"cmd_deep{i:04}.pid", 500, "9")
+        mk(f"cmd_deep{i:04}.after", 500, f"cmd_deep{i - 1:04} ")
+    assert sess.list_commands(env.cluster, "hydra_aaa111", limit=0)["total"] == 1509
+    from compute_sessions import login_helper
+    names = sorted(os.listdir(d), reverse=True)  # the end of the chain first: the deepest walk
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(os, "listdir", lambda _: names)
+        assert len(login_helper.command_rows(str(d))) == 1509
+    for f in d.iterdir():
+        if f.name.startswith(("cmd_w", "cmd_zz", "cmd_aa", "cmd_gone", "cmd_deep")):
+            f.unlink()
     assert sess.logs(env.cluster, ["hydra_aaa111", "cmd_settling"])["status"] == "running"
     # The default command is the newest running one, else the newest.
     # A command of an earlier activation cannot run, even while its heartbeat still looks fresh.

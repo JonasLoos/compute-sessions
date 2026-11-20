@@ -88,14 +88,14 @@ def _inner(command_id: str, after: list[str] | tuple[str, ...] = ()) -> str:
       - Heartbeat: a background loop touches `.pid` every _HEARTBEAT_SECONDS while this bash lives (`kill -0 $$` runs inside the container, where the PID is valid) and stops within that interval after any death, SIGKILL/OOM included. Job control puts it in a process group of its own, so after `.exit` a populated command group means processes of the command itself (see _KILL_SCRIPT).
       - The command runs in a subshell through `eval --` (a command may start with '-'), so it is parsed on its own (a trailing `# comment` or a heredoc cannot break the wrapper, a syntax error exits 2 with bash's message in the command's stderr), and its `exit`, `exec`, `set -e` or own EXIT trap end only the subshell.
       - `.exit` is written before the venv-snapshot epilogue (runner.py), which never delays the result; the epilogue is skipped when the session's runner bound no helper.
-      - `after` (`cs run --after`): the command starts only once each listed command has exited 0, waiting while it is queued or its heartbeat is fresh. `.wait` (the ids waited for) exists until the command starts — `.start` then gets the time of the real start — and stays when it never does: as soon as a listed command has failed or died, this one exits 125 without running, the reason on its stderr. The heartbeat runs during the wait, so the waiting command holds the session like a running one."""
+      - `after` (`cs run --after`): the command starts only once each listed command has exited 0, waiting while it is queued or its heartbeat is fresh. `.after` keeps the ids waited for; `.wait` exists until the command starts — `.start` then gets the time of the real start — and stays when it never does: as soon as a listed command has failed or died, this one exits 125 without running, the reason on its stderr. The heartbeat runs during the wait, so the waiting command holds the session like a running one."""
     b = f"{_LOGS}/{command_id}"
-    out, err, exit_f, pid_f, cmd_f, wait_f, start_f = (shlex.quote(f"{b}.{x}") for x in ("out", "err", "exit", "pid", "cmd", "wait", "start"))
+    out, err, exit_f, pid_f, cmd_f, wait_f, start_f, after_f = (shlex.quote(f"{b}.{x}") for x in ("out", "err", "exit", "pid", "cmd", "wait", "start", "after"))
     wait = ""
     if after:
         # Each round checks every listed command, so one that failed ends the wait at once. An empty `.exit` is still being written while the heartbeat is fresh. A command of an earlier activation (`.start` older than this container's sshd) without an exit died with it, even while its heartbeat still looks fresh.
         wait = (
-            f"printf '%s ' {' '.join(after)} > {wait_f}; "
+            f"printf '%s ' {' '.join(after)} > {after_f}; : > {wait_f}; "
             f"while :; do w=; for d in {' '.join(after)}; do "
             f"f={shlex.quote(_LOGS)}/$d; c=; [ -s \"$f.exit\" ] && IFS= read -r c < \"$f.exit\"; "
             f"if [ -n \"$c\" ]; then [ \"$c\" = 0 ] && continue; r=\"exited $c\"; "

@@ -218,7 +218,7 @@ def queue(cluster: Cluster, sid: str, command_id: str, command: str, release: bo
     """Queue a command on a pending session; the runner launches it once the session is active. `queued` is False when the session stopped being pending meanwhile (launch it directly then)."""
     from compute_sessions.run import container_script
     script = container_script(command_id, "__CS_QUEUED__", command=command, follow=False, release=release, after=after)
-    return cluster.access.call("queue", retry=False, sid=sid, cid=command_id, command=command, script=base64.b64encode(script).decode())
+    return cluster.access.call("queue", retry=False, sid=sid, cid=command_id, command=command, after=list(after), script=base64.b64encode(script).decode())
 
 
 def dequeue(cluster: Cluster, args: list[str]) -> dict:
