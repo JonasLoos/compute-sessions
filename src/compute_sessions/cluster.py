@@ -49,8 +49,9 @@ class Cluster:
         resolved_gpus = gpus if not partition.startswith("cpu-") else 0
 
         # gpu_type → sbatch --constraint. Only meaningful when actually requesting GPUs. Every `|`-separated token is checked against the allowlist.
-        if gpu_type is not None:
-            gpu_type = gpu_type.strip() or None
+        # `any` = no pin: the way to drop one that a re-activation would keep.
+        if gpu_type is not None and gpu_type.strip() in ("", "any"):
+            gpu_type = None
         if gpu_type is not None:
             if resolved_gpus == 0:
                 raise UsageError(f"gpu_type={gpu_type!r} requires a partition with gpus>0 (got partition={partition!r}, gpus={resolved_gpus})")

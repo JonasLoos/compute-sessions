@@ -505,22 +505,38 @@ def test_activate_clears_stale_runtime_state_and_does_not_clobber_a_fast_runner(
     assert (rec.status, rec.job_id, rec.node, rec.sshd_port) == (SessionStatus.ACTIVE, "4711", "head042", 2222)
 
 
-def test_activate_and_clone_reuse_previous_resources_without_flags(env):
+def test_activate_and_clone_keep_the_previous_value_of_a_resource_not_given(env):
     env.mp.setenv("SQUEUE_BYNAME", "")  # no session has a job yet
     env.record("hydra_aaa111", status=SessionStatus.INACTIVE, resources={"partition": "cpu-2h", "gpus": 0, "gpu_type": None, "mem": 8}, idle_timeout_minutes=45)
     info = sess.activate(env.cluster, "hydra_aaa111", sess.ResourceRequest())
     assert info.resources == {"partition": "cpu-2h", "gpus": 0, "gpu_type": None, "mem": 8} and info.idle_timeout_minutes == 45
     assert "--partition=cpu-2h" in env.slurm_log("sbatch")[-1] and "--gpus-per-node" not in env.slurm_log("sbatch")[-1]
-    clone = sess.clone(env.cluster, "hydra_aaa111", sess.ResourceRequest())
-    assert clone.resources["partition"] == "cpu-2h" and clone.idle_timeout_minutes == 45
-    # Any resource flag starts from the config defaults instead.
-    env.record("hydra_bbb222", status=SessionStatus.INACTIVE, resources={"partition": "cpu-2h", "gpus": 0, "gpu_type": None, "mem": 8})
-    info = sess.activate(env.cluster, "hydra_bbb222", sess.ResourceRequest(gpus=2))
-    assert info.resources == {"partition": "gpu-2h", "gpus": 2, "gpu_type": None, "mem": 42} and info.idle_timeout_minutes == 20
-    # --cpus is a resource flag like the others and reaches the scheduler.
-    env.record("hydra_ccc333", status=SessionStatus.INACTIVE)
+    clone = sess.clone(env.cluster, "hydra_aaa111", sess.ResourceRequest(mem=16))
+    assert clone.resources == {"partition": "cpu-2h", "gpus": 0, "gpu_type": None, "mem": 16} and clone.idle_timeout_minutes == 45
+    # One flag changes one resource.
+    big = {"partition": "gpu-2h", "gpus": 2, "gpu_type": "80gb|h100", "mem": 96, "cpus": 4}
+    env.record("hydra_bbb222", status=SessionStatus.INACTIVE, resources=big, idle_timeout_minutes=45)
+    info = sess.activate(env.cluster, "hydra_bbb222", sess.ResourceRequest(partition="gpu-test"))
+    assert info.resources == dict(big, partition="gpu-test") and info.idle_timeout_minutes == 45
+    # `any` drops a pin; an invalid value is refused before anything is submitted.
+    env.record("hydra_bbb222", status=SessionStatus.INACTIVE, resources=big)
+    assert sess.activate(env.cluster, "hydra_bbb222", sess.ResourceRequest(gpu_type="any")).resources == dict(big, gpu_type=None)
+    env.record("hydra_bbb222", status=SessionStatus.INACTIVE, resources=big)
+    n = len(env.slurm_log("sbatch"))
+    with pytest.raises(UsageError, match="invalid gpu_type"):
+        sess.activate(env.cluster, "hydra_bbb222", sess.ResourceRequest(gpu_type="nope"))
+    assert len(env.slurm_log("sbatch")) == n
+    # GPU settings do not carry across an activation without GPUs: a kept pin is dropped there, and the 0 GPUs of a cpu partition are not kept on a gpu one.
+    info = sess.activate(env.cluster, "hydra_bbb222", sess.ResourceRequest(partition="cpu-2h"))
+    assert info.resources == {"partition": "cpu-2h", "gpus": 0, "gpu_type": None, "mem": 96, "cpus": 4}
+    env.record("hydra_bbb222", status=SessionStatus.INACTIVE, resources=info.resources)
+    assert sess.activate(env.cluster, "hydra_bbb222", sess.ResourceRequest(partition="gpu-2h")).resources == {"partition": "gpu-2h", "gpus": 1, "gpu_type": None, "mem": 96, "cpus": 4}
+    env.record("hydra_bbb222", status=SessionStatus.INACTIVE, resources=big)
+    assert sess.activate(env.cluster, "hydra_bbb222", sess.ResourceRequest(gpus=0)).resources == dict(big, gpus=0, gpu_type=None)
+    # A session that never had resources starts from the config defaults.
+    env.record("hydra_ccc333", status=SessionStatus.INACTIVE, resources={})
     info = sess.activate(env.cluster, "hydra_ccc333", sess.ResourceRequest(partition="cpu-2h", cpus=8))
-    assert info.resources["cpus"] == 8 and "--cpus-per-task=8" in env.slurm_log("sbatch")[-1]
+    assert info.resources == {"partition": "cpu-2h", "gpus": 0, "gpu_type": None, "mem": 42, "cpus": 8} and "--cpus-per-task=8" in env.slurm_log("sbatch")[-1]
 
 
 @pytest.mark.parametrize("job_id, squeue, match", [
@@ -1025,11 +1041,14 @@ def test_cs_run_after_starts_once_the_listed_commands_succeeded(env):
     b = res.stdout.strip()
     assert res.exit_code == 0 and f"waits for {a} to succeed" in res.stderr
     _real_sleep(0.5)
-    states = {c["command_id"]: c["status"] for c in json.loads(_cs("commands", "hydra_aaa111", "--json").stdout)["commands"]}
-    assert states == {a: "running", b: "waiting"}
+    rows = {c["command_id"]: c for c in json.loads(_cs("commands", "hydra_aaa111", "--json").stdout)["commands"]}
+    assert {k: r["status"] for k, r in rows.items()} == {a: "running", b: "waiting"}
+    # A waiting command has not started: it has the time of the request, and is listed as newer than what it waits for.
+    assert "started_at" not in rows[b] and "queued_at" in rows[b] and list(rows) == [b, a]
     res = _cs("logs", "hydra_aaa111", "-f", b)
     assert res.exit_code == 0 and res.stdout == "from-a\n"
-    assert {c["command_id"]: c["status"] for c in json.loads(_cs("commands", "hydra_aaa111", "--json").stdout)["commands"]}[b] == "exited"
+    rows = {c["command_id"]: c for c in json.loads(_cs("commands", "hydra_aaa111", "--json").stdout)["commands"]}
+    assert rows[b]["status"] == "exited" and "queued_at" not in rows[b] and rows[a]["exited_at"] <= rows[b]["started_at"] <= rows[b]["exited_at"] and rows[a]["started_at"] < rows[b]["started_at"]
     # A dependency that fails while waited for (one of several, given after the session id and comma-separated) ends the wait at once, while the others still run: the command does not run and exits 125.
     c = _cs("run", "hydra_aaa111", "-d", "sleep 1; exit 3").stdout.strip()
     g = _cs("run", "hydra_aaa111", "-d", "sleep 30").stdout.strip()
@@ -1072,6 +1091,8 @@ def test_cs_run_after_edge_cases(env, tmp_path):
     z = _cs("run", "hydra_aaa111", "-d", "--after", y, "echo z").stdout.strip()
     res = _cs("logs", "hydra_aaa111", "-f", z)
     assert res.exit_code == 125 and f"{y} exited 125" in res.stderr and _cs("logs", "hydra_aaa111", y).exit_code == 125
+    rows = {c["command_id"]: c for c in json.loads(_cs("commands", "hydra_aaa111", "--json").stdout)["commands"]}
+    assert all(rows[c]["status"] == "exited" and rows[c]["exit_code"] == 125 and "started_at" not in rows[c] for c in (y, z))  # never started
     # A waiting command can be killed; what it waits for keeps running.
     w1 = _cs("run", "hydra_aaa111", "-d", "sleep 30").stdout.strip()
     w2 = _cs("run", "hydra_aaa111", "-d", "--after", w1, "echo never").stdout.strip()
@@ -1501,6 +1522,17 @@ def test_command_states_from_log_files(env):
     assert rows["cmd_dead"]["status"] == "killed" and "started_at" not in rows["cmd_dead"]
     assert rows["cmd_settling"]["status"] == "running"
     assert [r["command_id"] for r in data["commands"]] == ["cmd_settling", "cmd_live", "cmd_long", "cmd_dead"]
+    # A chain launched within one second (queued commands at activation): each command is listed as newer than the one it waits for.
+    for cid, after in (("cmd_w3", "cmd_w2"), ("cmd_w1", "cmd_live"), ("cmd_w2", "cmd_w1 cmd_long")):
+        mk(f"{cid}.start", 120)
+        mk(f"{cid}.pid", 3, "7")
+        mk(f"{cid}.wait", 120, after + " ")
+    rows = sess.list_commands(env.cluster, "hydra_aaa111")["commands"]
+    assert [r["command_id"] for r in rows][:5] == ["cmd_settling", "cmd_w3", "cmd_w2", "cmd_w1", "cmd_live"]
+    assert all(r["status"] == "waiting" and "started_at" not in r for r in rows[1:4])
+    for cid in ("cmd_w1", "cmd_w2", "cmd_w3"):
+        for ext in ("start", "pid", "wait"):
+            (d / f"{cid}.{ext}").unlink()
     assert sess.logs(env.cluster, ["hydra_aaa111", "cmd_settling"])["status"] == "running"
     # The default command is the newest running one, else the newest.
     # A command of an earlier activation cannot run, even while its heartbeat still looks fresh.

@@ -254,7 +254,7 @@ def _resource_epilog() -> str:
         f"--mem: GB (default {_CFG.default_mem}).",
         "--cpus: CPU cores (default: the cluster's, often 1-2) — set it for CPU-heavy work (data processing, CPU-bound sweeps).",
         "--idle-timeout: auto-shutdown after N minutes with no live `run` command and no sync/upload into the workdir; reading (logs, ls, download) does not reset the timer.",
-        "activate/clone without --partition/--gpus/--gpu-type/--mem/--cpus reuse the session's previous resources; any of them starts from the defaults above.",
+        "activate/clone: a flag that is not given keeps the session's previous value (the defaults above are for create); `--gpu-type any` drops a pin.",
     ]
     # \b disables click's paragraph rewrapping for the block that follows.
     return f"\b\nResource flags ({_CFG.host}):\n" + "\n".join(f"  {line}" for line in lines)
@@ -376,7 +376,7 @@ def create(partition: str | None, gpus: int | None, gpu_type: str | None, mem: i
 @_resource_options
 @_NO_WAIT
 def activate(session: str, partition: str | None, gpus: int | None, gpu_type: str | None, mem: int | None, cpus: int | None, idle_timeout_minutes: int | None, no_wait: bool) -> None:
-    """Start (or resume) a session. Resources are chosen per activation: without resource flags, the previous activation's are reused."""
+    """Start (or resume) a session. Resources are chosen per activation: a flag that is not given keeps the previous activation's value."""
     req = ResourceRequest(partition=partition, gpus=gpus, gpu_type=gpu_type, mem=mem, cpus=cpus, idle_timeout_minutes=idle_timeout_minutes)
     info = sess.activate(_cluster(), session, req)
     sid = info.session_id

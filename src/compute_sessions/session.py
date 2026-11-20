@@ -24,7 +24,7 @@ def _utcnow() -> str:
 
 @dataclass
 class ResourceRequest:
-    """Per-activation resource request. None = unset: filled from the config defaults by Cluster.resolve_resources — or, when no resource is set at all on a re-activation or clone, the session's previous resources are reused (idle timeout: the previous one, else 20 min)."""
+    """Per-activation resource request. None = not given: filled from the config defaults by Cluster.resolve_resources on a create; on a re-activation or clone, the session's previous value is kept (idle timeout: the previous one, else 20 min)."""
     partition: str | None = None
     gpus: int | None = None
     gpu_type: str | None = None
@@ -33,13 +33,23 @@ class ResourceRequest:
     idle_timeout_minutes: int | None = None
 
 
-def _resolve_request(cluster: Cluster, req: ResourceRequest, *, reuse: bool = False) -> dict | None:
-    """Validate a resource request against the config before anything is written: an invalid `--gpu-type` must fail before a record exists. With `reuse` and no resource given, None: the login node reuses the session's previous resources."""
+def _resolve_request(cluster: Cluster, req: ResourceRequest, sid: str | None = None) -> dict | None:
+    """Validate a resource request against the config before anything is written: an invalid `--gpu-type` must fail before a record exists. For a re-activation or clone of `sid`, a resource that is not given keeps the session's previous value; with none given, None: the login node reuses them as they are."""
     if req.idle_timeout_minutes is not None and not 1 <= req.idle_timeout_minutes <= 10080:
         raise UsageError(f"idle_timeout_minutes must be between 1 and 10080, got {req.idle_timeout_minutes}")
-    if reuse and all(v is None for v in (req.partition, req.gpus, req.gpu_type, req.mem, req.cpus)):
-        return None
-    return cluster.resolve_resources(partition=req.partition, gpus=req.gpus, gpu_type=req.gpu_type, mem=req.mem, cpus=req.cpus)
+    want = dict(partition=req.partition, gpus=req.gpus, gpu_type=req.gpu_type, mem=req.mem, cpus=req.cpus)
+    if sid is not None:
+        if all(v is None for v in want.values()):
+            return None
+        prev = cluster.call("session", [sid])["info"].get("resources") or {}
+        kept = {k: v for k, v in prev.items() if k in want and want[k] is None}
+        # GPU settings do not carry across an activation without GPUs: a cpu partition stored gpus=0, and a kept pin needs a GPU.
+        if str(prev.get("partition")).startswith("cpu-"):
+            kept.pop("gpus", None)
+        want.update(kept)
+        if req.gpu_type is None and (str(want["partition"]).startswith("cpu-") or want["gpus"] == 0):
+            want["gpu_type"] = None
+    return cluster.resolve_resources(**want)
 
 
 def _submit(cluster: Cluster, args: list[str], req: ResourceRequest, resources: dict | None, manifest: list[str] | None = None) -> SessionInfo:
@@ -90,15 +100,15 @@ def create(cluster: Cluster, req: ResourceRequest, cwd: Path) -> SessionInfo:
 
 def clone(cluster: Cluster, sid: str, req: ResourceRequest) -> SessionInfo:
     """A new session for the same project, seeded with a server-side copy of the source's workdir (contents + sync manifest, no laptop round trip), then activated like create(). Logs stay with the source."""
-    resources = _resolve_request(cluster, req, reuse=True)
+    resources = _resolve_request(cluster, req, sid)
     record = _new_record(cluster)
     return _create_then(cluster, record, lambda: cluster.call("clone", [sid], retry=False, timeout=3600, record=record, cap=cluster.cfg.max_sessions_per_repo),
                         lambda r: _submit(cluster, [r["sid"]], req, resources))
 
 
 def activate(cluster: Cluster, sid: str, req: ResourceRequest) -> SessionInfo:
-    """Submit the activation and return PENDING. Refuses while a previous job is live (an allocation can't be resized in place: deactivate first). Without resource flags, the previous activation's resources are reused."""
-    return _submit(cluster, [sid], req, _resolve_request(cluster, req, reuse=True))
+    """Submit the activation and return PENDING. Refuses while a previous job is live (an allocation can't be resized in place: deactivate first). A resource that is not given keeps the previous activation's value."""
+    return _submit(cluster, [sid], req, _resolve_request(cluster, req, sid))
 
 
 def deactivate(cluster: Cluster, sid: str, on_stopped: Callable[[list[dict], list[str]], None] | None = None) -> SessionInfo:
@@ -200,7 +210,7 @@ def logs(cluster: Cluster, args: list[str], *, since: tuple[int, int] | None = N
 
 
 def list_commands(cluster: Cluster, sid: str, *, limit: int | None = 50) -> dict:
-    """{commands, total, …}: the session's recorded commands, newest first — {command_id, status, [exit_code, started_at, exited_at]} with status exited | running | killed. Internal venv-snapshot commands are hidden."""
+    """{commands, total, …}: the session's recorded commands, newest first — {command_id, status, [exit_code, started_at, exited_at, queued_at]} with status exited | running | killed | queued | waiting; a command that has not started has queued_at (the time of the request) and no started_at. Internal venv-snapshot commands are hidden."""
     return cluster.call("commands", [sid], limit=max(0, int(limit or 0)))
 
 

@@ -333,7 +333,7 @@ def cmd_status(base, mark=0):
 
 
 def command_rows(logdir, mark=0):
-    """All recorded commands, newest first: {command_id, status, [exit_code, started_at, exited_at]}. started_at comes from `.start` (written once at launch) — the `.pid` mtime is the heartbeat. Internal `cmd_venvsnap_*` housekeeping is hidden. `mark`: see activation_mark."""
+    """All recorded commands, newest first: {command_id, status, [exit_code, started_at, exited_at, queued_at]}. started_at comes from `.start` — the `.pid` mtime is the heartbeat. A command that has not started has queued_at instead, the time of the request: one queued for the activation, and one held by `cs run --after` (`.wait` exists; `.start` is touched again when it starts). Internal `cmd_venvsnap_*` housekeeping is hidden. `mark`: see activation_mark."""
     now = time.time()
     rows = {}
     try:
@@ -370,6 +370,8 @@ def command_rows(logdir, mark=0):
             row["_exit_age"] = now - mtime
     for row in rows.values():
         pid_age, exit_age, start, queued, wait = row.pop("_pid_age"), row.pop("_exit_age"), row.pop("_start"), row.pop("_queued"), row.pop("_wait")
+        if wait:
+            row["started_at"], row["queued_at"] = None, start
         if pid_age is None and exit_age is None and queued is not None:
             row["status"], row["queued_at"] = "queued", queued
         elif exit_age is not None and (row["exit_code"] is not None or exit_age >= EXIT_SETTLE_SECONDS):
@@ -379,13 +381,21 @@ def command_rows(logdir, mark=0):
         else:
             row["exited_at"] = None
             if wait:
-                row["status"] = "waiting"  # cs run --after: started, but holding the command until the ones it waits for succeed
-    ordered = sorted(rows.values(), key=lambda r: r["started_at"] or r["exited_at"] or r.get("queued_at") or 0, reverse=True)
+                row["status"] = "waiting"  # cs run --after: holding the command until the ones it waits for succeed
+                row["_after"] = (read_cmd(os.path.join(logdir, row["command_id"] + ".wait")) or "").split()
+
+    def newness(r):
+        # A waiting command starts after the ones it waits for, so it is listed as newer than them — also when all carry the time of one second (a queued chain is launched at once).
+        if "_key" not in r:
+            r["_key"] = r["started_at"] or r["exited_at"] or r.get("queued_at") or 0
+            r["_key"] = max([r["_key"]] + [newness(rows[d]) + 0.001 for d in r.get("_after", ()) if d in rows])
+        return r["_key"]
+    ordered = sorted(rows.values(), key=lambda r: (newness(r), r["command_id"]), reverse=True)
     for r in ordered:
         for k in ("started_at", "exited_at", "queued_at"):
             if r.get(k) is not None:
                 r[k] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(r[k]))
-    return [{k: v for k, v in r.items() if v is not None} for r in ordered]
+    return [{k: v for k, v in r.items() if v is not None and not k.startswith("_")} for r in ordered]
 
 
 def read_slice(path, off, max_lines):
