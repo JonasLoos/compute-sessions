@@ -143,14 +143,6 @@ def _walltime_hit(info: dict) -> bool:
     return (ended - activated).total_seconds() >= limit * 0.97
 
 
-def _start_label(start: str | None) -> str | None:
-    """The scheduler's start forecast for a pending session, compact: "~start 15:30" today, else with the date. The scheduler reports its own (cluster-local) time."""
-    if not start:
-        return None
-    day, _, clock = start.partition("T")
-    return f"~start {clock[:5]}" if day == datetime.now().strftime("%Y-%m-%d") else f"~start {day[5:]} {clock[:5]}"
-
-
 def _res_summary(resources: dict) -> str:
     """Compact resources with units ("gpu-5h 1gpu 80gb|h100 42G 4cpu"), as create/activate echo them and list/show print them."""
     parts = [resources["partition"]] if resources.get("partition") else []
@@ -165,38 +157,33 @@ def _res_summary(resources: dict) -> str:
     return " ".join(parts)
 
 
-def _retry_pause(failures: int, exc: Exception, resume_hint: str) -> None:
-    """Backoff for a transient connection failure in a waiting loop; re-raises after 8 consecutive failures (~2 min). A network blip must not abort a wait whose job then allocates unwatched."""
-    if failures >= 8:
-        click.echo(f"cs: giving up after repeated connection failures — {resume_hint}", err=True)
-        raise exc
-    click.echo(f"cs: connection hiccup ({str(exc).splitlines()[0]}); retrying…", err=True)
-    time.sleep(min(30, 2 ** failures))
-
-
 def _wait_pending(session_id: str, label: str) -> dict:
     """Block while the session is pending, echoing queue state to stderr: every scheduler refresh (30 s) for the first ~2 minutes, then only on a changed reason or every ~5 minutes. Returns the first non-pending detail."""
     started = time.monotonic()
     last = {"reason": None, "printed": None}
+    retry = run_mod.Retry()
 
     def on_poll(detail: dict, _elapsed: float, fresh: bool) -> None:
+        retry.ok()
         if not fresh:
             return
         elapsed = time.monotonic() - started
         job = detail.get("job") or {}
         reason = job.get("reason")
         if elapsed < 120 or reason != last["reason"] or elapsed - last["printed"] >= 300:
-            click.echo(f"cs: {label} ({_dur(elapsed)})" + "".join(f" — {x}" for x in (reason, _start_label(job.get("estimated_start"))) if x), err=True)
+            click.echo(f"cs: {label} ({_dur(elapsed)})" + (f" — {reason}" if reason else ""), err=True)
             last["printed"] = elapsed
         last["reason"] = reason
 
-    failures = 0
     while True:
         try:
             return sess.wait_until_settled(_cluster(), session_id, on_poll)
         except RemoteError as exc:
-            failures += 1
-            _retry_pause(failures, exc, f"keep waiting with: cs show -w {session_id}")
+            # A network outage must not abort a wait whose job then allocates unwatched.
+            if not retry.failed(run_mod.Retry.FOLLOW):
+                click.echo(f"cs: giving up after repeated connection failures — keep waiting with: cs show -w {session_id}", err=True)
+                raise
+            retry.pause(str(exc).splitlines()[0], lambda reason: click.echo(f"cs: connection hiccup ({reason}); retrying…", err=True))
 
 
 def _wait_active(session_id: str) -> dict:
@@ -266,17 +253,28 @@ def _resource_epilog() -> str:
          if _CFG.gpu_types else "--gpu-type: no gpu types configured — leave unset."),
         f"--mem: GB (default {_CFG.default_mem}).",
         "--cpus: CPU cores (default: the cluster's, often 1-2) — set it for CPU-heavy work (data processing, CPU-bound sweeps).",
-        "--idle-timeout: auto-shutdown after N minutes with no live `run` command and no workdir file ops (sync/upload/download/ls); reading logs does not reset the timer.",
+        "--idle-timeout: auto-shutdown after N minutes with no live `run` command and no sync/upload into the workdir; reading (logs, ls, download) does not reset the timer.",
         "activate/clone without --partition/--gpus/--gpu-type/--mem/--cpus reuse the session's previous resources; any of them starts from the defaults above.",
     ]
     # \b disables click's paragraph rewrapping for the block that follows.
     return f"\b\nResource flags ({_CFG.host}):\n" + "\n".join(f"  {line}" for line in lines)
 
 
+class _GB(click.ParamType):
+    """A number of GB; the `G` that `cs list` prints after it is accepted too (`--mem 64G`)."""
+    name = "GB"
+
+    def convert(self, value, param, ctx):
+        m = re.fullmatch(r"(\d+)\s*(?:GB?)?", str(value).strip(), re.I)
+        if not m:
+            self.fail(f"{value!r} is not a number of GB (e.g. 64)", param, ctx)
+        return int(m.group(1))
+
+
 def _resource_options(f):
     f = click.option("--idle-timeout", "idle_timeout_minutes", type=int, default=None, metavar="MIN", help="Auto-shutdown after MIN idle minutes (default: the session's previous value, else 20).")(f)
     f = click.option("--cpus", type=int, default=None, metavar="N", help="CPU cores.")(f)
-    f = click.option("--mem", type=int, default=None, metavar="GB", help="Memory in GB.")(f)
+    f = click.option("--mem", type=_GB(), default=None, metavar="GB", help="Memory in GB.")(f)
     f = click.option("--gpu-type", default=None, help="Pin GPU type(s), OR with '|'.")(f)
     f = click.option("--gpus", type=int, default=None, help="GPU count.")(f)
     f = click.option("--partition", default=None, help="Slurm partition.")(f)
@@ -330,8 +328,6 @@ def list_cmd(all_projects: bool, as_json: bool) -> None:
                 former[i.project_id] = former.get(i.project_id, 0) + 1
             continue
         row = i.to_agent_json()
-        if d.get("estimated_start"):
-            row["estimated_start"] = d["estimated_start"]
         if all_projects:
             row["project_id"] = i.project_id
         (live if i.status in (SessionStatus.ACTIVE, SessionStatus.PENDING) else stopped).append((i, row))
@@ -355,7 +351,7 @@ def list_cmd(all_projects: bool, as_json: bool) -> None:
     table_rows = []
     for r in rows:
         res = _res_summary(r)
-        line = [r["session_id"], r["status"], _dur(r.get("time_in_status_seconds")), r.get("gpu") or "-", res or "-", "busy" if r.get("busy") else _dur(r.get("seconds_until_idle_deactivate")), _start_label(r.get("estimated_start")) or _dur(r.get("time_left_seconds"))]
+        line = [r["session_id"], r["status"], _dur(r.get("time_in_status_seconds")), r.get("gpu") or "-", res or "-", "busy" if r.get("busy") else _dur(r.get("seconds_until_idle_deactivate")), _dur(r.get("time_left_seconds"))]
         if all_projects:
             line.append(r.get("project_id", "-"))
         table_rows.append(line)
@@ -455,9 +451,9 @@ def show(session: str, wait: bool, as_json: bool) -> None:
         click.echo("failure log tail:\n" + detail["failure_log_tail"].rstrip())
 
 
-def _container(args: tuple[str, ...], **params) -> tuple[dict, list[str]]:
-    """Look up a `SESSION …` command's session on the cluster (marking activity) — (reply, remaining args)."""
-    r = _cluster().call("session", args, touch=True, **params)
+def _container(args: tuple[str, ...], touch: bool = False, **params) -> tuple[dict, list[str]]:
+    """Look up a `SESSION …` command's session on the cluster — (reply, remaining args). `touch` marks activity for the idle timer: for a launch or a write into the workdir, never for a read."""
+    r = _cluster().call("session", args, touch=touch, **params)
     return r, r["rest"]
 
 
@@ -521,7 +517,7 @@ def run(args: tuple[str, ...], detach: bool, tail_n: int | None, release: bool, 
 
     Local stdin is not forwarded: upload input files and read them in the workdir.
     """
-    r, rest = _container(args, after=_after_ids(after_opt))
+    r, rest = _container(args, touch=True, after=_after_ids(after_opt))
     rest, detach, tail_n, release, after_late = _run_options(rest, detach, tail_n, release)
     after = r["after"]
     if after_late:  # given after the session id: resolved once the session is known
@@ -708,7 +704,7 @@ def upload(args: tuple[str, ...]) -> None:
     For datasets, weights, .env — anything sync skips. LOCAL is relative to the project dir (absolute paths must stay inside it or an agent scratchpad: /tmp/claude-*, /tmp/codex-*, /tmp/agent-*), REMOTE to the workdir (default: the local basename). cp conventions: REMOTE ending in '/' (or an existing dir) receives the source inside it; otherwise it names the result — except that an existing dir with the source dir's own name is merged into, so repeating an upload does not nest. A directory is placed as a directory; 'dir/' as LOCAL merges its contents into REMOTE. Several LOCALs need a REMOTE ending in '/'. Missing destination directories are created.
     """
     usage = "usage: cs upload SESSION LOCAL... [REMOTE]"
-    r, rest = _container(args)
+    r, rest = _container(args, touch=True)
     if not rest:
         _usage(usage)
     sources, dest = _split_sources_dest(rest, usage)

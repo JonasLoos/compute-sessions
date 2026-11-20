@@ -128,15 +128,9 @@ def slurm(argv, timeout):
     return p.returncode, out[i + len(mark) + 1:] if i >= 0 else out, p.stderr.decode(errors="replace")
 
 
-def _start(text):
-    """squeue's %S as an ISO timestamp (cluster-local time), None for N/A/unknown."""
-    text = (text or "").strip()
-    return text if re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$", text) else None
-
-
 def job_state(job_id):
-    """{state, reason, node, [time_left], [estimated_start]} with state ∈ pending/running/gone/unknown. "unknown" means the query itself failed (controller unreachable, timeout) — never to be read as gone. estimated_start is the scheduler's own forecast for a pending job (when it has one)."""
-    rc, out, err = slurm(["squeue", "-h", "-j", str(job_id), "-o", "%T|%L|%R|%S"], 5)
+    """{state, reason, node, [time_left]} with state ∈ pending/running/gone/unknown. "unknown" means the query itself failed (controller unreachable, timeout) — never to be read as gone."""
+    rc, out, err = slurm(["squeue", "-h", "-j", str(job_id), "-o", "%T|%L|%R"], 5)
     if rc is None:
         return {"state": "unknown", "reason": "scheduler query timed out", "node": None}
     if rc != 0:
@@ -148,12 +142,12 @@ def job_state(job_id):
     text = out.strip()
     if not text:
         return {"state": "gone", "reason": None, "node": None}  # sbatch returns only once the job is queued, so an empty result means finished
-    state, time_left, col, start = (text.splitlines()[-1].split("|", 3) + ["", "", ""])[:4]
+    state, time_left, col = (text.splitlines()[-1].split("|", 2) + ["", ""])[:3]
     if state == "RUNNING":
         return {"state": "running", "reason": None, "node": col, "time_left": time_left or None}
     if state in ("PENDING", "CONFIGURING"):
         reason = col.strip("()")  # squeue prints a pending reason in parentheses, "(None)" when there is none
-        return {"state": "pending", "reason": reason if reason not in ("", "None") else None, "node": None, "time_left": time_left or None, "estimated_start": _start(start)}
+        return {"state": "pending", "reason": reason if reason not in ("", "None") else None, "node": None, "time_left": time_left or None}
     if state in TERMINAL_JOB_STATES:
         return {"state": "gone", "reason": "%s: %s" % (state, col) if col else state, "node": None}
     # SUSPENDED, REQUEUED, … still hold or will hold an allocation: pending, so a submit refuses to duplicate it.
@@ -221,7 +215,7 @@ class Ctx:
         return [r for r in recs if isinstance(r, dict) and r.get("session_id")]
 
     def touch_activity(self, sid):
-        """The idle monitor counts a fresh `.activity` mtime as activity — for workdir file ops and container commands. Reading logs/records never touches it: that must not hold hardware."""
+        """The idle monitor counts a fresh `.activity` mtime as activity — for writes into the workdir (sync, upload, copy) and command launches. Reads (logs, records, ls, download) never touch it: they work in any session state and must not hold hardware."""
         try:
             touch(self.sdir(sid) + "/.activity")
         except OSError:
@@ -423,18 +417,11 @@ def read_slice(path, off, max_lines):
 # ---------- ops ----------
 
 def op_list(ctx):
-    """Session records; a pending one gets the scheduler's start forecast (one scheduler query, only when something is pending)."""
     req = ctx.req
     recs = ctx.records()
     if not req.get("all"):
         # Same-directory sessions under another project id are kept too: the client flags them (the id derives from the git remote and changes when one is added).
         recs = [r for r in recs if r.get("project_id") == req.get("project_id") or r.get("project_path") == req.get("cwd")]
-    if any(r.get("status") == "pending" and r.get("job_id") for r in recs):
-        rc, out, _ = slurm(["squeue", "-h", "-u", pwd.getpwuid(os.getuid()).pw_name, "-t", "PENDING", "-o", "%i|%S"], 10)
-        starts = dict(l.strip().split("|", 1) for l in out.splitlines() if "|" in l) if rc == 0 else {}
-        for r in recs:
-            if r.get("status") == "pending" and _start(starts.get(str(r.get("job_id")))):
-                r["estimated_start"] = _start(starts[str(r["job_id"])])
     return {"sessions": recs}
 
 
@@ -668,7 +655,6 @@ def op_ls(ctx):
     sid, info, rest, note = ctx.resolve()
     if len(rest) > 1:
         raise Fail("too many arguments — usage: cs ls SESSION [PATH]", kind="usage")
-    ctx.touch_activity(sid)
     rel, real, _ = _workdir_target(ctx, sid, rest[0] if rest else "")
     if not os.path.lexists(real):
         raise Fail("path not found in session %s workdir: %r%s" % (sid, rel or ".", GLOB_HINT if any(c in rel for c in "*?[") else ""), kind="usage")
@@ -742,7 +728,6 @@ def op_copy(ctx):
     req = ctx.req
     src, _, note_s = _resolve_token(ctx, req["src"])
     dst, _, note_d = _resolve_token(ctx, req["dst"])
-    ctx.touch_activity(src)
     ctx.touch_activity(dst)
     copied = []
     for path in req["paths"]:
@@ -805,9 +790,9 @@ def op_delete(ctx):
     return {"deleted": deleted, "trash": trash, "keep_days": TRASH_KEEP_SECONDS // 86400}
 
 
-def _check_cap(ctx, project_id, cap):
+def _check_cap(recs, project_id, cap):
     if cap and cap > 0:
-        live = [r for r in ctx.records() if r.get("project_id") == project_id and r.get("status") in LIVE]
+        live = [r for r in recs if r.get("project_id") == project_id and r.get("status") in LIVE]
         if len(live) >= cap:
             raise Fail("repo %r already has %d active/pending session(s); limit is %d — deactivate one of yours (parallel agents may own others: %s) or raise max_sessions_per_repo in the config" % (project_id, len(live), cap, ", ".join(r["session_id"] for r in live[:4])), kind="usage")
 
@@ -827,11 +812,15 @@ def _new_session(ctx, record):
 
 
 def op_create(ctx):
+    """A new session, and as `seed` the workdir of the project's most recently created other session that completed a sync (it has a manifest): the first sync takes from it the files that are identical to the local ones, so only changed files travel."""
     record = ctx.req["record"]
-    _check_cap(ctx, record["project_id"], ctx.req.get("cap"))
+    recs = [r for r in ctx.records() if r.get("project_id") == record["project_id"]]
+    _check_cap(recs, record["project_id"], ctx.req.get("cap"))
     with locked(record["session_id"]):
         sid = _new_session(ctx, record)
-    return {"sid": sid, "workdir": ctx.sdir(sid) + "/workdir"}
+    dirs = (ctx.sdir(r["session_id"]) for r in sorted(recs, key=lambda r: r.get("created_at") or "", reverse=True) if SID_RE.match(r["session_id"]))
+    seed = next((d + "/workdir" for d in dirs if os.path.isfile(d + "/.sync-manifest") and os.path.isdir(d + "/workdir")), None)
+    return {"sid": sid, "workdir": ctx.sdir(sid) + "/workdir", "seed": seed}
 
 
 def op_clone(ctx):
@@ -839,7 +828,7 @@ def op_clone(ctx):
     src, src_info, rest, note = ctx.resolve()
     # The source's resources and idle timeout carry over: a clone without resource flags reuses them.
     record = dict(ctx.req["record"], project_id=src_info["project_id"], project_path=src_info.get("project_path", ""), resources=src_info.get("resources") or {}, idle_timeout_minutes=src_info.get("idle_timeout_minutes") or 0)
-    _check_cap(ctx, record["project_id"], ctx.req.get("cap"))
+    _check_cap(ctx.records(), record["project_id"], ctx.req.get("cap"))
     sid = record["session_id"]
     import shutil
     import subprocess

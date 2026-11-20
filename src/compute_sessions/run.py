@@ -65,7 +65,6 @@ _KEEPALIVE_SECONDS = 15
 _SSHD_PID = "/sshd/sshd.pid"
 # No frame for this long (keepalives come every 15 s) means a dead connection or a stuck follower: reconnect.
 _FRAME_TIMEOUT = 45
-_MAX_FAILURES = 8          # backoff 2, 4, 8, 16, 30, 30, 30 s: about 2 minutes
 # A connection that failed in the SSH handshake (tunnel socket missing or refused, sshd not answering) never ran anything, so a launch may be sent again. ssh runs with LogLevel=VERBOSE, which also logs "Authenticated to …" once a login succeeded; and a failed shared-connection attempt that falls back to a direct one leaves only the direct one's handshake error. Mux/forwarding errors alone are not enough: OpenSSH may fall back after them and run the command.
 _HANDSHAKE_FAILED = ("kex_exchange_identification", "ssh_exchange_identification", "Connection closed by UNKNOWN", "banner exchange")
 _SSH_NOISE = ("Warning: Permanently added", "Authenticated to ")
@@ -444,8 +443,38 @@ class _Connection:
         return lines[-1] if lines else f"connection ended (ssh exit {self.proc.returncode})"
 
 
+class Retry:
+    """A connection that keeps failing: backoff 2, 4, 8, 16, 30, 30 … s, until the patience is used up — counted from the first failure after the last success, on the monotonic clock, which stands still while a laptop sleeps. A launch that has not reached the container is given up soon (the caller waits for it); a follower or a wait only reads and keeps trying much longer: a network outage must not end the watch on a job that runs on."""
+    LAUNCH = 120
+    FOLLOW = 30 * 60
+
+    def __init__(self) -> None:
+        self.failures = 0
+        self.since = 0.0
+        self.told: tuple[str | None, float] = (None, 0.0)
+
+    def ok(self) -> None:
+        self.failures, self.told = 0, (None, 0.0)
+
+    def failed(self, patience: float) -> bool:
+        """Count a failure; False when the patience is used up."""
+        now = time.monotonic()
+        if not self.failures:
+            self.since = now
+        self.failures += 1
+        return now - self.since < patience
+
+    def pause(self, reason: str, report: Callable[[str], None] | None) -> None:
+        """Report the failure (the same reason again only every 5 minutes), then wait."""
+        now = time.monotonic()
+        if report and (reason != self.told[0] or now - self.told[1] >= 300):
+            report(reason)
+            self.told = (reason, now)
+        time.sleep(min(30, 2 ** min(self.failures, 5)))
+
+
 class StreamLost(ComputeSessionsError):
-    """The container stayed unreachable through the whole backoff. `launched`: True (the command keeps running remotely), False (it was never started), None (unknown)."""
+    """The container stayed unreachable until the patience was used up (see Retry). `launched`: True (the command keeps running remotely), False (it was never started), None (unknown)."""
 
     def __init__(self, msg: str, launched: bool | None):
         super().__init__(msg)
@@ -464,7 +493,7 @@ def stream(cluster, target: Target, command_id: str, out: Output, *, command: st
     After a failed connection, one helper request tells whether to keep trying the container: if the session is no longer active (its job is checked), or the command is already settled on the shared FS, the result comes from there (after the FS delay); otherwise the container is retried from the current offsets with backoff. Output comes only from the container while the session is active."""
     oo, eo = offsets
     launch = "pending" if command is not None else "done"   # pending → unknown (the connection broke after login) or done (S seen)
-    failures = 0
+    retry = Retry()
     missing_checks = 0
     sid = target.session_id
 
@@ -498,7 +527,7 @@ def stream(cluster, target: Target, command_id: str, out: Output, *, command: st
                 tag = ev[0]
                 if tag in ("O", "E"):
                     emit(*ev)
-                    failures = 0
+                    retry.ok()
                 elif tag == "S" or (tag == "P" and launch == "unknown"):
                     # P after an uncertain launch: the command exists after all.
                     launch = "done"
@@ -509,7 +538,7 @@ def stream(cluster, target: Target, command_id: str, out: Output, *, command: st
                 elif tag == "F":
                     raise SessionError(f"could not launch the command: {ev[1]}")
                 elif tag == "H":
-                    failures = 0
+                    retry.ok()
                 elif tag == "X":
                     return "exited", int(ev[1]) if ev[1].lstrip("-").isdigit() else None
                 elif tag == "K":
@@ -522,7 +551,7 @@ def stream(cluster, target: Target, command_id: str, out: Output, *, command: st
         finally:
             conn.close()
         if ended == "T":
-            failures = 0
+            retry.ok()
             continue
         if ended == "M":
             if launch == "done":
@@ -535,8 +564,7 @@ def stream(cluster, target: Target, command_id: str, out: Output, *, command: st
             continue
         if launch == "pending" and not conn.before_login():
             launch = "unknown"
-        failures += 1
-        if failures >= _MAX_FAILURES:
+        if not retry.failed(Retry.LAUNCH if launch == "pending" else Retry.FOLLOW):
             raise StreamLost(f"giving up after repeated connection failures ({conn.reason()})", {"done": True, "pending": False}.get(launch))
         try:
             r = cluster.call("logs", [sid, command_id], squeue=True, status_only=True)
@@ -556,9 +584,7 @@ def stream(cluster, target: Target, command_id: str, out: Output, *, command: st
                 if launch == "unknown" and on_launch:
                     on_launch()
                 return ("exited", r.get("exit_code")) if r["status"] == "exited" else ("killed", None)
-        if on_retry:
-            on_retry(reason)
-        time.sleep(min(30, 2 ** failures))
+        retry.pause(reason, on_retry)
 
 
 def _container_capture(cluster, target: Target, remote_cmd: str, timeout: float = 60) -> tuple[int, str, str]:

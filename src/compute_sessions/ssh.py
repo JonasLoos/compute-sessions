@@ -25,7 +25,7 @@ _HELPER_TIMEOUT = 180.0      # one login-node helper request
 _RSYNC_IO_TIMEOUT = 120
 # Transient transfer failures — rsync's own timeout (30) or a dropped connection (12 protocol stream, 10 socket I/O, 255 ssh transport) — are resumed; anything else (23 partial transfer, 3 file selection, 11 file I/O …) is a real error a retry would only repeat.
 _RSYNC_RETRY_CODES = frozenset({10, 12, 30, 255})
-_RSYNC_RETRY_PAUSES = (10, 30)  # seconds before the 2nd and 3rd attempt
+_RSYNC_RETRY_PAUSES = (10, 30, 60, 120, 180, 180)  # seconds before the 2nd … 7th attempt: a network outage of about 10 minutes is waited out
 # Received bytes of an interrupted file are kept in this sibling dir on the receiving side, so a retry resumes instead of restarting from zero. Never under the final name: a truncated file must not be mistakable for a complete one.
 _RSYNC_PARTIAL_DIR = ".rsync-partial"
 # Container connections are shared for this long after their last use: back-to-back commands skip the handshake. (An open connection does not count as activity for the idle monitor.)
@@ -157,17 +157,20 @@ class HostAccess:
                 return proc.stdout + proc.stderr
             if pause is None or proc.returncode not in _RSYNC_RETRY_CODES:
                 break
-            reason = next((l for l in proc.stderr.splitlines() if l.strip()), f"exit {proc.returncode}")
+            # ssh's note that it runs without the shared connection is not the failure.
+            reason = next((l for l in proc.stderr.splitlines() if l.strip() and "disabling multiplexing" not in l), f"exit {proc.returncode}")
             log.warning("cs: transfer interrupted (%s) — resuming in %ds (attempt %d)", reason.strip(), pause, attempt + 1)
             time.sleep(pause)
         raise RemoteError("rsync failed" + (f" after {attempt} attempts" if attempt > 1 else ""), command=" ".join(shlex.quote(a) for a in full), stderr=proc.stderr, exit_code=proc.returncode)
 
-    def rsync_files(self, local_root: Path, rel_files: Iterable[str], remote_dir: str, *, follow_symlinks: bool = False) -> str:
-        """rsync a list of files (relative to local_root) into remote_dir; returns rsync's itemized output. `follow_symlinks` copies link targets (rsync -L) instead of the links."""
+    def rsync_files(self, local_root: Path, rel_files: Iterable[str], remote_dir: str, *, follow_symlinks: bool = False, seed: str | None = None) -> str:
+        """rsync a list of files (relative to local_root) into remote_dir; returns rsync's itemized output. `follow_symlinks` copies link targets (rsync -L) instead of the links. `seed`: a directory on the cluster (another workdir of the project) — a file that is identical there is copied from it on the cluster instead of sent. Identical means by content (--checksum), not size and time: session code can write to the seed."""
         files = list(rel_files)
         if not files:
             return ""
         args = ["-L"] if follow_symlinks else []
+        if seed:
+            args += ["--checksum", f"--copy-dest={seed}"]
         args += ["--itemize-changes", "--stats", "--files-from=-", f"{local_root}/", self._remote(f"{remote_dir}/")]
         return self._rsync(args, input="\n".join(files) + "\n")
 

@@ -83,7 +83,7 @@ def create(cluster: Cluster, req: ResourceRequest, cwd: Path) -> SessionInfo:
 
     def finish(r: dict) -> SessionInfo:
         if files:
-            cluster.access.rsync_files(cwd, files, r["workdir"])
+            cluster.access.rsync_files(cwd, files, r["workdir"], seed=r.get("seed"))
         return _submit(cluster, [r["sid"]], req, resources, manifest=files)
     return _create_then(cluster, record, lambda: cluster.access.call("create", retry=False, record=record, cap=cluster.cfg.max_sessions_per_repo), finish)
 

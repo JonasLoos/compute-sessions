@@ -412,20 +412,14 @@ def test_list_shows_the_time_left_of_an_active_session(env):
     assert "time_left_seconds" not in json.loads(_cs("list", "--json").stdout)[1]  # no limit in the partition name
 
 
-def test_a_pending_session_shows_its_wait_and_the_schedulers_start_forecast(env, monkeypatch):
+def test_a_pending_session_shows_its_wait(env, monkeypatch):
     submitted = _iso(datetime.now(timezone.utc) - timedelta(minutes=12))
     env.record("hydra_aaa111", status=SessionStatus.PENDING, job_id="4711", submitted_at=submitted)
-    today = datetime.now().strftime("%Y-%m-%d")
-    monkeypatch.setenv("SQUEUE_STDOUT", f"4711|{today}T15:30:00")
     row = json.loads(_cs("list", "--json").stdout)[0]
-    assert row["estimated_start"] == f"{today}T15:30:00" and 715 <= row["time_in_status_seconds"] <= 725
-    assert re.search(r"hydra_aaa111 +pending +12m0\ds .* ~start 15:30$", _cs("list").stdout, re.M)
-    # cs show's job block carries the same forecast (from the job's own query); N/A means none.
-    monkeypatch.setenv("SQUEUE_STDOUT", f"PENDING|2:00:00|(Priority)|{today}T15:30:00")
-    assert sess.show(env.cluster, "hydra_aaa111", probe=False)["job"]["estimated_start"] == f"{today}T15:30:00"
-    monkeypatch.setenv("SQUEUE_STDOUT", "PENDING|2:00:00|(Priority)|N/A")
-    assert sess.show(env.cluster, "hydra_aaa111", probe=False)["job"]["estimated_start"] is None
-    assert cli._start_label("2030-01-02T03:04:05") == "~start 01-02 03:04"
+    assert 715 <= row["time_in_status_seconds"] <= 725
+    assert re.search(r"hydra_aaa111 +pending +12m0\ds ", _cs("list").stdout)
+    monkeypatch.setenv("SQUEUE_STDOUT", "PENDING|2:00:00|(Priority)")
+    assert sess.show(env.cluster, "hydra_aaa111", probe=False)["job"] == {"state": "pending", "reason": "Priority", "node": None, "time_left": "2:00:00"}
 
 
 def test_an_argument_with_spaces_gets_a_word_splitting_hint(env):
@@ -1313,7 +1307,7 @@ def test_a_launch_is_repeated_only_after_a_before_login_failure(env, monkeypatch
     _flaky(env, ["before_login", "before_login"])
     res = _cs("run", "hydra_aaa111", f"echo x >> {count}; echo hi")
     assert res.exit_code == 0 and res.stdout == "hi\n" and count.read_text() == "x\n"
-    assert res.stderr.count("connection hiccup") == 2
+    assert res.stderr.count("connection hiccup") == 1  # the same reason is not reported again at once
 
 
 def test_a_dropped_launch_is_followed_not_repeated(env, monkeypatch):
@@ -1418,6 +1412,7 @@ def test_a_run_on_a_session_whose_job_is_gone_fails_at_once(env, monkeypatch):
 
 def test_giving_up_flushes_tail_output_and_keeps_the_command(env, monkeypatch):
     _fast_sleep(monkeypatch)
+    monkeypatch.setattr(run_mod.Retry, "FOLLOW", 0.05)
     env.active()
     _write_cmd(env, "cmd_i", out=b"a\nb\nc\n", pid=str(os.getpid()))
     _flaky(env, ["before_login"] * 20)
@@ -1872,6 +1867,66 @@ def test_one_login_node_request_per_read_command(env, monkeypatch):
         assert len(ops) == 1, (argv, ops)
 
 
+def test_retry_keeps_trying_until_its_patience_is_used_up(monkeypatch):
+    t, sleeps, told = [0.0], [], []
+    monkeypatch.setattr(run_mod.time, "monotonic", lambda: t[0])
+    monkeypatch.setattr(run_mod.time, "sleep", lambda s: (sleeps.append(s), t.__setitem__(0, t[0] + s)))
+    retry = run_mod.Retry()
+    while retry.failed(600):
+        retry.pause("network is down", told.append)
+    assert sleeps[:5] == [2, 4, 8, 16, 30] and set(sleeps[5:]) == {30} and sum(sleeps) == 600
+    assert told == ["network is down"] * 2  # at once, then every 5 minutes
+    retry.ok()  # a success: the next failure starts with fresh patience and is reported
+    assert retry.failed(600)
+    retry.pause("network is down", told.append)
+    assert len(told) == 3 and sleeps[-1] == 2
+
+
+def test_create_takes_unchanged_files_from_the_projects_newest_workdir(env, monkeypatch):
+    for name, text in (("a.txt", "same"), ("b.txt", "local"), ("c.txt", "local-c")):
+        (env.proj / name).write_text(text)
+    env.record("hydra_old000", status=SessionStatus.INACTIVE)
+    env.record("hydra_new000", status=SessionStatus.FAILED)  # newer, but its sync never completed (no manifest): not a seed
+    (env.base / "sessions" / "hydra_new000" / "config.json").write_text(json.dumps({**env.read("hydra_new000").to_json(), "created_at": "2026-02-01T00:00:00Z"}))
+    seed = env.base / "sessions" / "hydra_old000" / "workdir"
+    (seed.parent / ".sync-manifest").write_text("a.txt\n")
+    (seed / "a.txt").write_text("same")
+    # Session code can write to the seed: a changed file of the same size and time is not taken, nor a link out of the workdir.
+    (seed / "b.txt").write_text("LOCAL")
+    st = (env.proj / "b.txt").stat()
+    os.utime(seed / "b.txt", (st.st_atime, st.st_mtime))
+    (env.base / "secret").write_text("local-c")
+    (seed / "c.txt").symlink_to(env.base / "secret")
+    calls, outputs = [], []
+    real = env.access._rsync
+    monkeypatch.setattr(env.access, "_rsync", lambda args, input=None: (calls.append(args), outputs.append(real(args, input)))[1] or outputs[-1])
+    info = sess.create(env.cluster, sess.ResourceRequest(), env.proj)
+    wd = env.base / "sessions" / info.session_id / "workdir"
+    assert [(wd / n).read_text() for n in ("a.txt", "b.txt", "c.txt")] == ["same", "local", "local-c"] and not (wd / "c.txt").is_symlink()
+    assert "--checksum" in calls[0] and f"--copy-dest={seed}" in calls[0]
+    assert {line.split()[-1] for line in outputs[0].splitlines() if re.match(r"^[<>]f", line)} == {"b.txt", "c.txt"}  # a.txt was not sent: copied on the cluster
+    # A later sync of the session compares with its own workdir only.
+    sess.sync(env.cluster, info.session_id)
+    assert not any(a.startswith("--copy-dest") for a in calls[1])
+
+
+def test_reads_do_not_hold_the_idle_timer(env):
+    env.record("hydra_aaa111", status=SessionStatus.INACTIVE)
+    d = env.base / "sessions" / "hydra_aaa111"
+    (d / "workdir" / "result.txt").write_text("r")
+    (env.proj / "up.txt").write_text("u")
+    assert _cs("ls", "hydra_aaa111").exit_code == 0 and _cs("download", "hydra_aaa111", "result.txt", "result.txt").exit_code == 0
+    assert (env.proj / "result.txt").read_text() == "r" and not (d / ".activity").exists()
+    assert _cs("upload", "hydra_aaa111", "up.txt").exit_code == 0 and (d / ".activity").exists()
+
+
+def test_mem_accepts_the_unit_cs_prints():
+    gb = cli._GB()
+    assert [gb.convert(v, None, None) for v in ("64", "64G", "64gb", " 8 G ")] == [64, 64, 64, 8]
+    with pytest.raises(cli.click.BadParameter):
+        gb.convert("64M", None, None)
+
+
 # ---------- transport ----------
 
 def _rsync_access(monkeypatch, returncodes: list[int]):
@@ -1892,7 +1947,7 @@ def _rsync_access(monkeypatch, returncodes: list[int]):
 @pytest.mark.parametrize("returncodes, pauses, final_error", [
     ([30, 12, 0], [10, 30], None),   # transient codes: paused and resumed until it passes
     ([23], [], 23),                  # a real error is not retried
-    ([30, 30, 30], [10, 30], 30),    # three strikes
+    ([30] * 7, [10, 30, 60, 120, 180, 180], 30),    # an outage longer than the pauses
 ])
 def test_rsync_retries_only_transient_failures(monkeypatch, returncodes, pauses, final_error):
     acc, calls, sleeps = _rsync_access(monkeypatch, returncodes)
