@@ -148,9 +148,9 @@ class HostAccess:
         return ["-e", " ".join(shlex.quote(x) for x in self._ssh_base())]
 
     def _rsync(self, args: list[str], input: str | None = None) -> str:
-        """rsync over the master; returns stdout+stderr. Transient failures are retried with the partial file resumed; a retry that makes no progress fails the same way, so a genuine outage costs at most the pauses."""
+        """rsync over the master; returns stdout+stderr. Transient failures are retried with the partial file resumed; a retry that makes no progress fails the same way, so a genuine outage costs at most the pauses. `-z`: rsync ≥ 3.2 on both ends picks zstd on its own — text (code, jsonl, logs) moves ~4× faster over a slow link, incompressible data (checkpoints) as fast as without."""
         self.open()
-        full = ["rsync", "-a", f"--timeout={_RSYNC_IO_TIMEOUT}", f"--partial-dir={_RSYNC_PARTIAL_DIR}", *self._rsync_transport(), *args]
+        full = ["rsync", "-a", "-z", f"--timeout={_RSYNC_IO_TIMEOUT}", f"--partial-dir={_RSYNC_PARTIAL_DIR}", *self._rsync_transport(), *args]
         for attempt, pause in enumerate((*_RSYNC_RETRY_PAUSES, None), 1):
             proc = subprocess.run(full, input=input, stdin=subprocess.DEVNULL if input is None else None, capture_output=True, text=True, errors="replace")
             if proc.returncode == 0:
