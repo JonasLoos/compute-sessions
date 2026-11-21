@@ -423,8 +423,9 @@ def test_list_keeps_the_projects_and_same_directory_sessions(env):
     env.record("hydra_bbb222", project_id="former-id")              # same dir, old project id
     env.record("hydra_ccc333", project_id="other", project_path="/elsewhere")
     (env.base / "sessions" / "hydra_zz_stray" / "workdir").mkdir(parents=True)  # a create that died before its record
-    assert sorted(d["session_id"] for d in env.cluster.call("list")["sessions"]) == ["hydra_aaa111", "hydra_bbb222"]
-    assert len(env.cluster.call("list", all=True)["sessions"]) == 3
+    r = env.cluster.call("list", keep=20)
+    assert [d["session_id"] for d in r["sessions"]] == ["hydra_aaa111"] and r["former"] == {"former-id": 1} and r["older"] == 0
+    assert len(env.cluster.call("list", all=True, keep=20)["sessions"]) == 3
     res = _cs("list")
     assert res.exit_code == 0 and "hydra_aaa111" in res.stdout and "hydra_bbb222" not in res.stdout
     assert "former project id 'former-id'" in res.stderr
@@ -439,6 +440,12 @@ def test_list_shows_live_sessions_and_the_20_most_recently_stopped(env, monkeypa
     assert ids == ["hydra_live01"] + [f"hydra_{n:06d}" for n in range(24, 4, -1)]
     assert "5 older inactive/failed session(s) not shown" in res.stderr
     assert re.search(r"hydra_live01 +active .* busy", _cs("list").stdout)
+    # Many records are read by forked workers; a broken record is skipped, all others arrive.
+    for n in range(25, 200):
+        env.record(f"hydra_{n:06d}", status=SessionStatus.INACTIVE, last_deactivated_at="2025-12-01T00:00:00Z")
+    (env.base / "sessions" / "hydra_000199" / "config.json").write_text("{broken")
+    r = env.cluster.call("list", keep=500)
+    assert len(r["sessions"]) == 200 and r["older"] == 0 and len(env.cluster.call("list", keep=20)["sessions"]) == 21
 
 
 def test_list_shows_the_time_left_of_an_active_session(env):

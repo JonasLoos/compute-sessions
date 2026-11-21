@@ -92,6 +92,38 @@ def kind_of(path):
     return "dir" if os.path.isdir(path) else "file" if os.path.exists(path) else "missing"
 
 
+def forked(fn, parts):
+    """fn(part) of each part in a child process of its own; the results (JSON-serializable lists) concatenated. A part whose child gave no result is done here."""
+    kids = []
+    for part in parts:
+        r, w = os.pipe()
+        try:
+            pid = os.fork()
+        except OSError:  # out of processes: this part is done here
+            os.close(w)
+            pid = None
+        if pid == 0:
+            try:
+                os.close(r)
+                with os.fdopen(w, "wb") as fh:
+                    fh.write(json.dumps(fn(part)).encode())
+            finally:
+                os._exit(0)
+        os.close(w)
+        kids.append((pid, r, part))
+    out = []
+    for pid, r, part in kids:
+        with os.fdopen(r, "rb") as fh:
+            data = fh.read()
+        if pid is not None:
+            os.waitpid(pid, 0)
+        try:
+            out += json.loads(data)
+        except ValueError:
+            out += fn(part)
+    return out
+
+
 @contextmanager
 def locked(sid):
     """Per-session lock on the login node's local disk (flock on a shared FS is unreliable). The directory is private so no other user can plant the lock files."""
@@ -202,16 +234,11 @@ class Ctx:
             return []
 
     def records(self, ids=None):
-        """Records read in parallel: per-file latency dominates on a shared FS."""
+        """Records of all (or the given) sessions. Per-file latency dominates on a shared FS, and the reads of one process do not overlap there even from several threads: forked readers do."""
         ids = self.ids() if ids is None else ids
-        if not ids:
-            return []
-        if len(ids) == 1:
-            recs = [read_json(self.record_path(ids[0]))]
-            return [r for r in recs if isinstance(r, dict) and r.get("session_id")]
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(min(16, len(ids))) as ex:
-            recs = list(ex.map(lambda s: read_json(self.record_path(s)), ids))
+        read = lambda part: [read_json(self.record_path(s)) for s in part]  # noqa: E731
+        n = min(16, len(ids) // 8)
+        recs = forked(read, [ids[i::n] for i in range(n)]) if n > 1 else read(ids)
         return [r for r in recs if isinstance(r, dict) and r.get("session_id")]
 
     def touch_activity(self, sid):
@@ -428,12 +455,21 @@ def read_slice(path, off, max_lines):
 # ---------- ops ----------
 
 def op_list(ctx):
+    """The live sessions and the `keep` most recently stopped ones — of the request's project, or of all with `all` — plus how many stopped ones are left out. Sessions of the request's directory under another project id are only counted, per id (`former`): the id derives from the git remote and changes when one is added."""
     req = ctx.req
-    recs = ctx.records()
+    recs, former = ctx.records(), {}
     if not req.get("all"):
-        # Same-directory sessions under another project id are kept too: the client flags them (the id derives from the git remote and changes when one is added).
-        recs = [r for r in recs if r.get("project_id") == req.get("project_id") or r.get("project_path") == req.get("cwd")]
-    return {"sessions": recs}
+        mine = []
+        for r in recs:
+            if r.get("project_id") == req.get("project_id"):
+                mine.append(r)
+            elif r.get("project_path") == req.get("cwd"):
+                former[r.get("project_id")] = former.get(r.get("project_id"), 0) + 1
+        recs = mine
+    live = [r for r in recs if r.get("status") in LIVE]
+    stopped = sorted((r for r in recs if r.get("status") not in LIVE), key=lambda r: r.get("last_deactivated_at") or r.get("created_at") or "", reverse=True)
+    keep = max(0, int(req.get("keep") or 0))
+    return {"sessions": live + stopped[:keep], "older": max(0, len(stopped) - keep), "former": former}
 
 
 def reconcile(ctx, sid, info):

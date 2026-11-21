@@ -317,16 +317,12 @@ def cli() -> None:
 def list_cmd(all_projects: bool, as_json: bool) -> None:
     """List sessions (the cwd project's by default): every live one, and the most recently stopped ones."""
     cluster = _cluster()
-    pid, cwd = cluster.project()
-    # The project id derives from the git origin and can re-key when a remote is added — orphaning every earlier session from a plain `cs list`. Same-directory sessions under other ids are flagged.
-    former: dict[str, int] = {}
+    pid, _ = cluster.project()
+    # The login node picks the live sessions and the most recently stopped ones; it counts the rest, and the same-directory sessions under other project ids (the id derives from the git origin and can re-key when a remote is added — orphaning every earlier session from a plain `cs list`).
+    reply = cluster.call("list", all=all_projects, keep=LIST_INACTIVE)
     live, stopped = [], []
-    for d in cluster.call("list", all=all_projects)["sessions"]:
+    for d in reply["sessions"]:
         i = SessionInfo.from_json(d)
-        if not all_projects and i.project_id != pid:
-            if i.project_path == cwd:
-                former[i.project_id] = former.get(i.project_id, 0) + 1
-            continue
         row = i.to_agent_json()
         if all_projects:
             row["project_id"] = i.project_id
@@ -334,11 +330,11 @@ def list_cmd(all_projects: bool, as_json: bool) -> None:
     # Active before pending, most recently changed first; then the most recently stopped.
     live.sort(key=lambda p: (p[0].status != SessionStatus.ACTIVE, p[1].get("time_in_status_seconds") or 0))
     stopped.sort(key=lambda p: p[0].last_deactivated_at or p[0].created_at, reverse=True)
-    rows = [r for _, r in live + stopped[:LIST_INACTIVE]]
-    for fid, n in sorted(former.items()):
+    rows = [row for _, row in live + stopped]
+    for fid, n in sorted(reply["former"].items()):
         click.echo(f"cs: {n} session(s) for this directory live under a former project id {fid!r} — `cs list --all` shows them", err=True)
-    if len(stopped) > LIST_INACTIVE:
-        click.echo(f"cs: {len(stopped) - LIST_INACTIVE} older inactive/failed session(s) not shown", err=True)
+    if reply["older"]:
+        click.echo(f"cs: {reply['older']} older inactive/failed session(s) not shown", err=True)
     if as_json:
         click.echo(json.dumps(rows, indent=2))
         return
