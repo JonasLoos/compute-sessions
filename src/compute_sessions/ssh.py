@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fcntl
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -31,9 +32,42 @@ _RSYNC_PARTIAL_DIR = ".rsync-partial"
 # Container connections are shared for this long after their last use: back-to-back commands skip the handshake. (An open connection does not count as activity for the idle monitor.)
 _CONTAINER_PERSIST = "60s"
 
-# The helper source travels on stdin ahead of the request; this bootstrap (the only thing on the command line) reads exactly that many bytes and runs them. -I: no cwd/user-site/PYTHON* on sys.path, so a stray `json.py` on the login node cannot hijack the import.
-_BOOT = "import sys;exec(compile(sys.stdin.buffer.read(int(sys.argv[1])),'cs-helper','exec'))"
+# The helper runs as `python3 -I -S -c BOOT …` with the request on stdin. -I: no cwd/user-site/PYTHON* on sys.path, so a stray `json.py` on the login node cannot hijack an import; -S: no site import (the helper is stdlib only). The compiled helper is kept on the login node, in a private dir of its local temp dir (like the session locks; out of reach of the containers), under the hash of its source and the interpreter's version: a request sends only its JSON. A miss runs nothing and answers _NEED; the client then sends the source ahead of the request once, and _BOOT_STORE compiles, keeps and runs it.
 _HELPER_SOURCE = Path(__file__).with_name("login_helper.py").read_bytes()
+_HELPER_KEY = hashlib.sha256(_HELPER_SOURCE).hexdigest()[:24]
+_NEED = "__CS_NEED_HELPER__"
+_BOOT_CACHE = """import sys, os, stat, marshal, tempfile
+d = os.path.join(tempfile.gettempdir(), 'cs-helper-%d' % os.getuid())
+p = os.path.join(d, '%s-%x' % (sys.argv[1], sys.hexversion))
+def private():
+    s = os.lstat(d)
+    return stat.S_ISDIR(s.st_mode) and s.st_uid == os.getuid() and not s.st_mode & 0o077
+"""
+_BOOT_CACHED = _BOOT_CACHE + """try:
+    assert private()
+    with open(p, 'rb') as f:
+        c = marshal.load(f)
+except Exception:
+    print(sys.argv[2])
+    sys.exit()
+exec(c)
+"""
+_BOOT_STORE = _BOOT_CACHE + """import time
+c = compile(sys.stdin.buffer.read(int(sys.argv[2])), 'cs-helper', 'exec')
+try:
+    os.makedirs(d, 0o700, exist_ok=True)
+    assert private()
+    t = '%s.%d' % (p, os.getpid())
+    with open(t, 'wb') as f:
+        f.write(marshal.dumps(c))
+    os.replace(t, p)
+    for n in os.listdir(d):
+        if os.path.join(d, n) != p and time.time() - os.lstat(os.path.join(d, n)).st_mtime > 7 * 86400:
+            os.unlink(os.path.join(d, n))
+except Exception:
+    pass
+exec(c)
+"""
 
 log = logging.getLogger(__name__)
 
@@ -104,17 +138,21 @@ class HostAccess:
 
     # ---------- the login-node helper ----------
 
-    def _helper_argv(self, nsrc: int) -> list[str]:
-        return self._ssh_base() + [self.host, f"python3 -I -c {shlex.quote(_BOOT)} {nsrc}"]
+    def _helper_argv(self, boot: str, *args: str) -> list[str]:
+        return self._ssh_base() + [self.host, " ".join([f"python3 -I -S -c {shlex.quote(boot)}", *args])]
 
     def call(self, op: str, *, retry: bool = True, timeout: float = _HELPER_TIMEOUT, **params) -> dict:
-        """One helper request: all login-node work of `op`, one round trip. A transport failure that produced no reply (e.g. a master whose connection died during laptop sleep) is re-sent once on a fresh connection — callers pass retry=False for operations that must not run twice (create, clone, submit)."""
+        """One helper request: all login-node work of `op`, one round trip (two when the login node does not have this helper yet). A transport failure that produced no reply (e.g. a master whose connection died during laptop sleep) is re-sent once on a fresh connection — callers pass retry=False for operations that must not run twice (create, clone, submit)."""
         marker = f"__CS_REPLY_{secrets.token_hex(8)}__"
-        stdin = _HELPER_SOURCE + json.dumps({"op": op, "marker": marker, "base": self.cfg.remote_base, **params}).encode()
+        request = json.dumps({"op": op, "marker": marker, "base": self.cfg.remote_base, **params}).encode()
         for attempt in (1, 2):
             self.open()
-            proc = _run(self._helper_argv(len(_HELPER_SOURCE)), timeout=timeout, input=stdin)
+            proc = _run(self._helper_argv(_BOOT_CACHED, _HELPER_KEY, _NEED), timeout=timeout, input=request)
             out = proc.stdout.decode(errors="replace")
+            if marker + "\n" not in out and _NEED in out.splitlines():
+                # Nothing ran: send the source along.
+                proc = _run(self._helper_argv(_BOOT_STORE, _HELPER_KEY, str(len(_HELPER_SOURCE))), timeout=timeout, input=_HELPER_SOURCE + request)
+                out = proc.stdout.decode(errors="replace")
             i = out.find(marker + "\n")
             if i >= 0:
                 break

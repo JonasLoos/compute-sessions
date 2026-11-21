@@ -51,13 +51,16 @@ class LocalAccess(HostAccess):
     def __init__(self, cfg: Config, home: Path):
         super().__init__(cfg)
         self.home = home
+        # The login node's temp dir (helper cache, session locks), one per test.
+        self.tmp = home / "tmp"
+        self.tmp.mkdir(exist_ok=True)
         self.container_calls = 0
 
     def open(self) -> None:
         pass
 
-    def _helper_argv(self, nsrc: int) -> list[str]:
-        return ["env", f"HOME={self.home}", os.environ.get("CS_TEST_HELPER_PYTHON", "python3"), "-I", "-c", ssh_mod._BOOT, str(nsrc)]
+    def _helper_argv(self, boot: str, *args: str) -> list[str]:
+        return ["env", f"HOME={self.home}", f"TMPDIR={self.tmp}", os.environ.get("CS_TEST_HELPER_PYTHON", "python3"), "-I", "-S", "-c", boot, *args]
 
     def _remote(self, path: str) -> str:
         return path
@@ -374,9 +377,45 @@ def test_helper_ignores_a_stray_module_in_the_working_dir(env, tmp_path):
 
 def test_helper_reply_survives_shell_banners(env, monkeypatch):
     noisy = env.access._helper_argv
-    monkeypatch.setattr(env.access, "_helper_argv", lambda n: ["bash", "-c", 'trap "echo bye" EXIT; echo "Welcome! {banner}"; echo noise >&2; "$@"', "x", *noisy(n)])
+    monkeypatch.setattr(env.access, "_helper_argv", lambda *a: ["bash", "-c", 'trap "echo bye" EXIT; echo "Welcome! {banner}"; echo noise >&2; "$@"', "x", *noisy(*a)])
     env.record("hydra_aaa111")
+    for _ in range(2):  # the source is sent along, then the kept helper runs
+        assert env.access.call("session", args=["hydra_aaa111"])["sid"] == "hydra_aaa111"
+
+
+def test_the_login_node_keeps_the_compiled_helper(env, monkeypatch):
+    env.record("hydra_aaa111")
+    sent: list[int] = []
+    real = ssh_mod._run
+    monkeypatch.setattr(ssh_mod, "_run", lambda args, *, timeout, input=None: sent.append(len(input or b"")) or real(args, timeout=timeout, input=input))
+    cache = env.access.tmp / f"cs-helper-{os.getuid()}"
+    src = len(ssh_mod._HELPER_SOURCE)
     assert env.access.call("session", args=["hydra_aaa111"])["sid"] == "hydra_aaa111"
+    assert len(sent) == 2 and sent[0] < 1000 and sent[1] > src  # a miss runs nothing, then the source goes along once
+    assert oct(cache.stat().st_mode & 0o777) == "0o700" and len(list(cache.iterdir())) == 1
+    sent.clear()
+    env.access.call("session", args=["hydra_aaa111"])
+    assert len(sent) == 1 and sent[0] < 1000
+    # A damaged entry is a miss, and is replaced.
+    (entry,) = cache.iterdir()
+    entry.write_bytes(b"garbage")
+    sent.clear()
+    assert env.access.call("session", args=["hydra_aaa111"])["sid"] == "hydra_aaa111" and len(sent) == 2
+    sent.clear()
+    env.access.call("session", args=["hydra_aaa111"])
+    assert len(sent) == 1
+    # A cache dir that is not private is never read nor written: every request sends the source along, and works.
+    cache.chmod(0o755)
+    sent.clear()
+    for _ in range(2):
+        assert env.access.call("session", args=["hydra_aaa111"])["sid"] == "hydra_aaa111"
+    assert len(sent) == 4
+    # A non-idempotent request that missed the cache ran only once.
+    cache.chmod(0o700)
+    for e in cache.iterdir():
+        e.unlink()
+    env.access.call("create", retry=False, record=sess._new_record(env.cluster, env.pid, str(env.proj)))
+    assert len(env.records()) == 2
 
 
 def test_list_keeps_the_projects_and_same_directory_sessions(env):
