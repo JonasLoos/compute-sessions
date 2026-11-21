@@ -910,11 +910,12 @@ def op_submit(ctx):
         r = req.get("resources") or info.get("resources")
         if not r:
             raise Fail("session %s has no previous resources to reuse — pass --partition (and --gpus/--mem as needed)" % sid, kind="usage")
-        if req.get("manifest") is not None:
-            write_lines(ctx.sdir(sid) + "/.sync-manifest", req["manifest"])
+        lock = req.get("first_sync_lock")
+        if lock is not None and not re.match(r"^([0-9a-f]{16}|nolock)$", lock):
+            raise Fail("invalid lock hash: %r" % lock, kind="usage")
         prev = info.get("status"), info.get("job_id")
-        # The previous activation's runtime state must not show through while pending — nor its job id: show() would find that job gone and fail the fresh session.
-        info.update(resources=r, idle_timeout_minutes=req.get("idle_timeout_minutes") or info.get("idle_timeout_minutes") or 20, image=req["image"], status="pending", job_id=None, node=None, sshd_port=None, gpu=None, last_activity_at=None, job_started_at=None, stop_reason=None, busy=None, submitted_at=now_iso())
+        # The previous activation's runtime state must not show through while pending — nor its job id: show() would find that job gone and fail the fresh session. `first_sync_lock` (a create, whose first sync runs while the job waits): the hash of the uv.lock being synced, for a runner that starts before the sync is done.
+        info.update(resources=r, idle_timeout_minutes=req.get("idle_timeout_minutes") or info.get("idle_timeout_minutes") or 20, image=req["image"], status="pending", job_id=None, node=None, sshd_port=None, gpu=None, last_activity_at=None, job_started_at=None, stop_reason=None, busy=None, submitted_at=now_iso(), first_sync_lock=lock)
         ctx.write_info(sid, info)  # before sbatch: the runner reads the record as its first act
         # The job's own log is kept out of logs/, which the container can write: the scheduler follows a symlink planted at the path it opens. It opens --output before the runner runs, so the directory is made here.
         logs = ctx.sdir(sid) + "/runner-logs"

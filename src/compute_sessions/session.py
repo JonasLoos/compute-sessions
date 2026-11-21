@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import re
 import secrets
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 from compute_sessions.cluster import Cluster
 from compute_sessions.errors import RemoteError, SessionError, UsageError
@@ -52,11 +55,9 @@ def _resolve_request(cluster: Cluster, req: ResourceRequest, sid: str | None = N
     return cluster.resolve_resources(**want)
 
 
-def _submit(cluster: Cluster, args: list[str], req: ResourceRequest, resources: dict | None, manifest: list[str] | None = None) -> SessionInfo:
+def _submit(cluster: Cluster, args: list[str], req: ResourceRequest, resources: dict | None, first_sync_lock: str | None = None) -> SessionInfo:
     cfg = cluster.cfg
-    params = dict(resources=resources, idle_timeout_minutes=req.idle_timeout_minutes, image=cfg.image, login=cfg.login_host or cfg.host, exclude_nodes=list(cfg.exclude_nodes))
-    if manifest is not None:
-        params["manifest"] = manifest
+    params = dict(resources=resources, idle_timeout_minutes=req.idle_timeout_minutes, image=cfg.image, login=cfg.login_host or cfg.host, exclude_nodes=list(cfg.exclude_nodes), first_sync_lock=first_sync_lock)
     info = SessionInfo.from_json(cluster.call("submit", args, retry=False, **params)["info"])
     # A previous activation's shared container connection points at a dead endpoint.
     cluster.access.close_container(info.session_id)
@@ -85,17 +86,44 @@ def _create_then(cluster: Cluster, record: dict, start: Callable[[], dict], fini
 
 
 def create(cluster: Cluster, req: ResourceRequest, cwd: Path) -> SessionInfo:
-    """Create a session for the project at `cwd`: record, initial sync, and the first activation (returns PENDING)."""
+    """Create a session for the project at `cwd`: record, the first activation, then the initial sync while the job waits for its allocation (returns PENDING). Nobody else knows the id before the sync is done, so nothing runs on a partial workdir; a runner that starts earlier takes the hash of the uv.lock being synced from the record (`first_sync_lock`) to pick the venv snapshot."""
     cwd = cwd.resolve()
     resources = _resolve_request(cluster, req)
     files = plan_sync(cwd)
     record = _new_record(cluster, derive_project_id(cwd), str(cwd))
+    lock = hashlib.sha256((cwd / "uv.lock").read_bytes()).hexdigest()[:16] if "uv.lock" in files else "nolock"
 
     def finish(r: dict) -> SessionInfo:
+        info = _submit(cluster, [r["sid"]], req, resources, first_sync_lock=lock)
         if files:
-            cluster.access.rsync_files(cwd, files, r["workdir"], seed=r.get("seed"))
-        return _submit(cluster, [r["sid"]], req, resources, manifest=files)
+            with _activity_while(cluster, r["sid"]):
+                cluster.access.rsync_files(cwd, files, r["workdir"], seed=r.get("seed"))
+        cluster.access.call("sync_finish", sid=r["sid"], files=files)
+        return info
     return _create_then(cluster, record, lambda: cluster.access.call("create", retry=False, record=record, cap=cluster.cfg.max_sessions_per_repo), finish)
+
+
+# A sync is a write into the workdir, so it marks activity for the idle timer — every this many seconds while it runs (the runner counts a mark of the last minute).
+_SYNC_ACTIVITY_SECONDS = 30
+
+
+@contextmanager
+def _activity_while(cluster: Cluster, sid: str) -> Iterator[None]:
+    """Mark activity while the block runs: a job that starts during a long first sync must not idle out before the sync is done. A client that dies mid-sync stops the marks, and the idle timer ends the job."""
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(_SYNC_ACTIVITY_SECONDS):
+            try:
+                cluster.access.call("session", args=[sid], touch=True)
+            except Exception:
+                pass
+    t = threading.Thread(target=beat, daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        stop.set()
 
 
 def clone(cluster: Cluster, sid: str, req: ResourceRequest) -> SessionInfo:

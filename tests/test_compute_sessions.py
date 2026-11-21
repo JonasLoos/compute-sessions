@@ -662,12 +662,30 @@ def test_create_validates_the_request_before_writing_anything(env, monkeypatch):
     assert not (env.base / "sessions").exists()
 
 
-def test_create_syncs_and_submits(env):
+def test_create_submits_then_syncs_while_the_job_waits(env, monkeypatch):
     (env.proj / "train.py").write_text("print(1)")
+    seen = []
+    real = env.access.rsync_files
+    # The job is queued before the transfer, and the runner can tell that the first sync is not done yet.
+    monkeypatch.setattr(env.access, "rsync_files", lambda *a, **k: seen.append(env.records()[0]) or real(*a, **k))
     info = sess.create(env.cluster, sess.ResourceRequest(partition="cpu-2h"), env.proj)
     assert (info.status, info.job_id, info.project_path) == (SessionStatus.PENDING, "4711", str(env.proj))
     sdir = env.base / "sessions" / info.session_id
     assert (sdir / "workdir" / "train.py").read_text() == "print(1)" and (sdir / ".sync-manifest").read_text() == "train.py\n"
+    assert (seen[0].status, seen[0].job_id) == (SessionStatus.PENDING, "4711")
+    assert json.loads((sdir / "config.json").read_text())["first_sync_lock"] == "nolock"
+    # With a uv.lock: its hash, as the runner computes it; a re-activation clears it.
+    (env.proj / "uv.lock").write_text("lock v1")
+    env.mp.setenv("SQUEUE_BYNAME", "")  # the first session's job is not this one's
+    info2 = sess.create(env.cluster, sess.ResourceRequest(partition="cpu-2h"), env.proj)
+    path = env.base / "sessions" / info2.session_id / "config.json"
+    rec = json.loads(path.read_text())
+    assert rec["first_sync_lock"] == _load_runner()._sha256_16(env.proj / "uv.lock")
+    path.write_text(json.dumps({**rec, "status": "inactive"}))
+    sess.activate(env.cluster, info2.session_id, sess.ResourceRequest())
+    assert json.loads(path.read_text())["first_sync_lock"] is None
+    with pytest.raises(UsageError, match="invalid lock hash"):
+        env.cluster.call("submit", [info2.session_id], image="x", login="x", first_sync_lock="../*")
     # The session cap counts live sessions of the project.
     cluster = Cluster(_cfg(remote_base=str(env.base), max_sessions_per_repo=1), env.access)
     with pytest.raises(SessionError, match="limit is 1"):
@@ -685,10 +703,12 @@ def test_create_that_does_not_complete_leaves_a_failed_record(env, monkeypatch, 
     with pytest.raises((RemoteError, KeyboardInterrupt)):
         sess.create(env.cluster, sess.ResourceRequest(), env.proj)
     (rec,) = env.records()
-    assert rec.status == SessionStatus.FAILED and rec.job_id is None and rec.last_deactivated_at
+    assert rec.status == SessionStatus.FAILED and rec.last_deactivated_at and not (env.base / "sessions" / rec.session_id / ".sync-manifest").exists()
+    # The job was queued before the transfer: the abort cancels it (by the session's job name).
+    assert rec.job_id == (None if step == "sbatch" else "4711") and len(env.slurm_log("scancel")) == 1
 
 
-def test_a_create_whose_abort_cannot_reach_the_cluster_leaves_no_live_record(env, monkeypatch):
+def test_a_create_whose_abort_cannot_reach_the_cluster_leaves_a_job_its_idle_timer_ends(env, monkeypatch):
     (env.proj / "train.py").write_text("print(1)")
     real = HostAccess.call
 
@@ -698,16 +718,30 @@ def test_a_create_whose_abort_cannot_reach_the_cluster_leaves_no_live_record(env
         return real(self, op, **kw)
 
     def rsync_fails(*a, **k):
-        # Not live during the initial sync either: only the submit makes the record pending.
-        (rec,) = env.records()
-        assert rec.status == SessionStatus.INACTIVE
         raise RemoteError("rsync failed")
     monkeypatch.setattr(LocalAccess, "call", network_down)
     monkeypatch.setattr(env.access, "rsync_files", rsync_fails)
     with pytest.raises(RemoteError, match="rsync failed"):
         sess.create(env.cluster, sess.ResourceRequest(), env.proj)
+    # Never a pending record without a job (nothing would reconcile it): the job is real, nobody marks activity for it, and its idle timer ends it.
     (rec,) = env.records()
-    assert rec.status == SessionStatus.INACTIVE and rec.job_id is None
+    assert rec.status == SessionStatus.PENDING and rec.job_id == "4711"
+
+
+def test_a_long_first_sync_marks_activity(env, monkeypatch):
+    (env.proj / "train.py").write_text("print(1)")
+    monkeypatch.setattr(sess, "_SYNC_ACTIVITY_SECONDS", 0.05)
+    real = env.access.rsync_files
+    marks = []
+
+    def slow(*a, **k):
+        d = env.base / "sessions" / env.records()[0].session_id
+        _real_sleep(0.5)
+        marks.append((d / ".activity").exists())
+        return real(*a, **k)
+    monkeypatch.setattr(env.access, "rsync_files", slow)
+    sess.create(env.cluster, sess.ResourceRequest(), env.proj)
+    assert marks == [True]
 
 
 def test_an_interrupted_first_request_leaves_a_failed_record(env, monkeypatch):
@@ -2154,6 +2188,33 @@ def test_runner_busy_means_a_running_command(tmp_path):
     assert runner.command_live(sess)
     (sess.logdir / "cmd_a.exit").write_text("0")
     assert not runner.command_live(sess)
+
+
+def test_runner_picks_the_snapshot_of_the_lock_being_synced(tmp_path, monkeypatch):
+    runner = _load_runner()
+    sess = runner.Session(tmp_path, "s1")
+    sess.workdir.mkdir(parents=True)
+    cache = tmp_path / "venv-cache"
+    cache.mkdir()
+    for name in ("aaaaaaaaaaaaaaaa.f1.100.tar.zst", "bbbbbbbbbbbbbbbb.f2.200.tar.zst"):
+        (cache / name).write_text("")
+    os.utime(cache / "aaaaaaaaaaaaaaaa.f1.100.tar.zst", (100, 100))  # the older one
+    restored = []
+    monkeypatch.setattr(runner.subprocess, "run", lambda argv, **k: restored.append(next(a for a in argv if a.endswith(":/cs-snapshot.tar.zst:ro"))) or SimpleNamespace(returncode=0))
+    venv = tmp_path / "venv"
+    venv.mkdir()
+    # The first sync is still running (no manifest, no uv.lock yet): the record's hash picks the snapshot.
+    runner._restore_venv(sess, {"first_sync_lock": "aaaaaaaaaaaaaaaa"}, "img", venv, cache)
+    assert "aaaaaaaaaaaaaaaa.f1" in restored[-1] and (venv / ".cs-freeze-hash").read_text() == "f1\n"
+    # Once synced, the workdir's uv.lock decides (here: no snapshot of its hash, so the newest).
+    (sess.dir / ".sync-manifest").write_text("uv.lock\n")
+    (sess.workdir / "uv.lock").write_text("other")
+    runner._restore_venv(sess, {"first_sync_lock": "aaaaaaaaaaaaaaaa"}, "img", venv, cache)
+    assert "bbbbbbbbbbbbbbbb.f2" in restored[-1]
+    # A malformed hash is not used as a pattern.
+    (sess.dir / ".sync-manifest").unlink()
+    runner._restore_venv(sess, {"first_sync_lock": "*"}, "img", venv, cache)
+    assert "bbbbbbbbbbbbbbbb.f2" in restored[-1]
 
 
 def test_runner_gpu_check_passes_without_a_cuda_driver(tmp_path):

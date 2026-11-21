@@ -511,10 +511,15 @@ def _sha256_16(path):
     return h.hexdigest()[:16]
 
 
-def _restore_venv(sess, image, venv_dir, venv_cache):
-    """Restore /cs-venv from the project's newest snapshot: prefer one tagged with the current uv.lock hash, else take the newest as a stale base for `uv sync` to delta-fix, else start empty. Snapshot identity is the OBSERVED venv state — a `uv pip freeze` hash — not the lock hash: `uv pip install` changes the venv without the lock, and a lock edit without a sync changes no venv state. The lock hash only picks the restore candidate ("nolock" for lock-less projects). Archive names are <locktag>.<freezehash>.<epoch>.tar.zst; the current state's hash is mirrored at /cs-venv/.cs-freeze-hash (at the mount root, outside uv's /cs-venv/venv) so the helper can skip unchanged states."""
+def _restore_venv(sess, cfg, image, venv_dir, venv_cache):
+    """Restore /cs-venv from the project's newest snapshot: prefer one tagged with the current uv.lock hash, else take the newest as a stale base for `uv sync` to delta-fix, else start empty. Snapshot identity is the OBSERVED venv state — a `uv pip freeze` hash — not the lock hash: `uv pip install` changes the venv without the lock, and a lock edit without a sync changes no venv state. The lock hash only picks the restore candidate ("nolock" for lock-less projects). Archive names are <locktag>.<freezehash>.<epoch>.tar.zst; the current state's hash is mirrored at /cs-venv/.cs-freeze-hash (at the mount root, outside uv's /cs-venv/venv) so the helper can skip unchanged states.
+    A new session's first sync runs while its job waits for the allocation, and may not be done yet (no `.sync-manifest`): the record then names the hash of the uv.lock being synced."""
     lock = sess.workdir / "uv.lock"
-    lock_tag = _sha256_16(lock) if lock.is_file() else "nolock"
+    first = cfg.get("first_sync_lock")
+    if first and re.match(r"^([0-9a-f]{16}|nolock)$", first) and not (sess.dir / ".sync-manifest").exists():
+        lock_tag = first
+    else:
+        lock_tag = _sha256_16(lock) if lock.is_file() else "nolock"
 
     def newest(pattern):
         snaps = sorted(venv_cache.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -572,7 +577,7 @@ def activate(sess, cfg, port, login, procs, cleanups):
     venv_dir = Path(f"/tmp/cs-venv.{sess.id}")
     venv_dir.mkdir(parents=True, exist_ok=True)
     venv_cache.mkdir(parents=True, exist_ok=True)
-    _restore_venv(sess, image, venv_dir, venv_cache)
+    _restore_venv(sess, cfg, image, venv_dir, venv_cache)
 
     sess.helpers_dir.mkdir(parents=True, exist_ok=True)
     helper = sess.helpers_dir / "venv-snapshot.sh"
