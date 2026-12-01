@@ -24,6 +24,8 @@ Then let an agent do the rest: ask it to *"set up my cluster for compute-session
 
 Configuration is one TOML file at `~/.config/compute-sessions/config.toml` — see the [annotated example](examples/config.toml), and [examples/](examples/) for known-good configs for specific clusters. The partitions and GPU types are rendered into `cs create`/`cs activate` `--help`.
 
+To upgrade: `uv tool upgrade compute-sessions`, `cs install-skills`, then copy `runner.py` from `cs assets` to the cluster's `remote_base` again (live sessions are unaffected).
+
 
 ## Usage
 
