@@ -580,6 +580,7 @@ def test_activate_and_clone_keep_the_previous_value_of_a_resource_not_given(env)
     env.record("hydra_bbb222", status=SessionStatus.INACTIVE, resources=big)
     assert sess.activate(env.cluster, "hydra_bbb222", sess.ResourceRequest(gpus=0)).resources == dict(big, gpus=0, gpu_type=None)
     # A session that never had resources starts from the config defaults.
+    env.record("hydra_aaa111", status=SessionStatus.INACTIVE)  # stays under the session cap of 3
     env.record("hydra_ccc333", status=SessionStatus.INACTIVE, resources={})
     info = sess.activate(env.cluster, "hydra_ccc333", sess.ResourceRequest(partition="cpu-2h", cpus=8))
     assert info.resources == {"partition": "cpu-2h", "gpus": 0, "gpu_type": None, "mem": 42, "cpus": 8} and "--cpus-per-task=8" in env.slurm_log("sbatch")[-1]
@@ -690,6 +691,32 @@ def test_create_submits_then_syncs_while_the_job_waits(env, monkeypatch):
     cluster = Cluster(_cfg(remote_base=str(env.base), max_sessions_per_repo=1), env.access)
     with pytest.raises(SessionError, match="limit is 1"):
         sess.create(cluster, sess.ResourceRequest(partition="cpu-2h"), env.proj)
+
+
+def test_session_cap_holds_for_concurrent_creates_and_activates(env):
+    """Parallel agents: creates whose early checks all pass, and re-activations (no early check), together never make more sessions live than the cap."""
+    env.mp.setenv("SQUEUE_BYNAME", "")  # no session has a job yet
+    env.mp.setenv("SBATCH_SLEEP", "0.2")  # widens the window between the check and sbatch
+    cluster = Cluster(_cfg(remote_base=str(env.base), max_sessions_per_repo=3), env.access)
+    for i in range(4):
+        env.record(f"hydra_old00{i}", status=SessionStatus.INACTIVE)
+    results: list = []
+
+    def attempt(fn) -> None:
+        try:
+            results.append(fn().status)
+        except SessionError as exc:
+            results.append(str(exc))
+    jobs = [lambda i=i: sess.activate(cluster, f"hydra_old00{i}", sess.ResourceRequest()) for i in range(4)]
+    jobs += [lambda: sess.create(cluster, sess.ResourceRequest(partition="cpu-2h"), env.proj) for _ in range(4)]
+    threads = [threading.Thread(target=attempt, args=(fn,)) for fn in jobs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count(SessionStatus.PENDING) == 3
+    assert all("limit is 3" in r for r in results if r != SessionStatus.PENDING)
+    assert sum(r.status in (SessionStatus.ACTIVE, SessionStatus.PENDING) for r in env.records()) == 3
 
 
 @pytest.mark.parametrize("step", ["rsync", "interrupt", "sbatch"])

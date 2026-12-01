@@ -57,7 +57,7 @@ def _resolve_request(cluster: Cluster, req: ResourceRequest, sid: str | None = N
 
 def _submit(cluster: Cluster, args: list[str], req: ResourceRequest, resources: dict | None, first_sync_lock: str | None = None) -> SessionInfo:
     cfg = cluster.cfg
-    params = dict(resources=resources, idle_timeout_minutes=req.idle_timeout_minutes, image=cfg.image, login=cfg.login_host or cfg.host, exclude_nodes=list(cfg.exclude_nodes), first_sync_lock=first_sync_lock)
+    params = dict(resources=resources, idle_timeout_minutes=req.idle_timeout_minutes, image=cfg.image, login=cfg.login_host or cfg.host, exclude_nodes=list(cfg.exclude_nodes), first_sync_lock=first_sync_lock, cap=cfg.max_sessions_per_repo)
     info = SessionInfo.from_json(cluster.call("submit", args, retry=False, **params)["info"])
     # A previous activation's shared container connection points at a dead endpoint.
     cluster.access.close_container(info.session_id)
